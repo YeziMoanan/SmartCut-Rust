@@ -38,6 +38,7 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _exportCancellation;
     private CancellationTokenSource? _thumbnailCancellation;
     private Task? _thumbnailTask;
+    private Task? _activeCacheTask;
     private Task? _activeExportTask;
     private string? _sourcePath;
     private string? _jobId;
@@ -90,6 +91,26 @@ public partial class MainWindow : Window
         if (_closePending)
         {
             e.Cancel = true;
+            return;
+        }
+
+        if (_activeCacheTask is { IsCompleted: false } activeCacheTask)
+        {
+            e.Cancel = true;
+            _closePending = true;
+            try
+            {
+                await activeCacheTask;
+            }
+            catch (Exception ex)
+            {
+                BottomStatusText.Text = $"缓存操作结束时遇到错误：{ex.Message}";
+            }
+            finally
+            {
+                _closePending = false;
+                Close();
+            }
             return;
         }
 
@@ -276,6 +297,11 @@ public partial class MainWindow : Window
             SetStatus("导出期间不能替换素材，请等待导出结束。");
             return false;
         }
+        if (_activeCacheTask is { IsCompleted: false })
+        {
+            SetStatus("缓存目录操作期间不能替换素材，请稍后再试。");
+            return false;
+        }
         if (!File.Exists(path))
         {
             ShowError("找不到素材", $"文件不存在：\n{path}");
@@ -402,9 +428,12 @@ public partial class MainWindow : Window
             image.BeginInit();
             image.CacheOption = BitmapCacheOption.OnLoad;
             image.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
-            image.UriSource = new Uri(Path.GetFullPath(thumbnailPath), UriKind.Absolute);
-            image.EndInit();
-            image.Freeze();
+            using (var stream = File.OpenRead(thumbnailPath))
+            {
+                image.StreamSource = stream;
+                image.EndInit();
+                image.Freeze();
+            }
 
             if (!string.Equals(_sourcePath, sourcePath, StringComparison.OrdinalIgnoreCase)) return;
             PreviewPoster.Source = image;
@@ -568,6 +597,136 @@ public partial class MainWindow : Window
     }
 
     private async void RefreshDiagnostics_Click(object sender, RoutedEventArgs e) => await RefreshDiagnosticsAsync(restoreConfiguredPaths: true);
+
+    private async void ChooseCacheDirectory_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isImporting)
+        {
+            SetStatus("素材导入完成后再更改缓存位置。");
+            return;
+        }
+
+        var dialog = new OpenFolderDialog
+        {
+            Title = "选择缩略图缓存目录",
+            Multiselect = false,
+        };
+        if (!string.IsNullOrWhiteSpace(_cacheDirectory) && Directory.Exists(_cacheDirectory))
+            dialog.InitialDirectory = _cacheDirectory;
+        if (dialog.ShowDialog(this) != true) return;
+
+        await TrackCacheOperationAsync(() => PersistCacheDirectoryAsync(dialog.FolderName));
+    }
+
+    private async void ResetCacheDirectory_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isImporting)
+        {
+            SetStatus("素材导入完成后再恢复默认缓存位置。");
+            return;
+        }
+        await TrackCacheOperationAsync(() => PersistCacheDirectoryAsync(null));
+    }
+
+    private async void ClearThumbnailCache_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isImporting)
+        {
+            SetStatus("素材导入完成后再清理缩略图缓存。");
+            return;
+        }
+
+        var usage = _cacheBytes is { } bytes ? FormatByteCount(bytes) : "占用未知";
+        var choice = MessageBox.Show(
+            this,
+            $"将清理当前缩略图缓存（当前统计 {usage}）。操作只删除缓存目录顶层由 SmartCut 命名的 JPG 文件，不会删除素材、草稿或导出文件。继续吗？",
+            "清理缩略图缓存",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (choice != MessageBoxResult.Yes) return;
+
+        await TrackCacheOperationAsync(ClearThumbnailCacheAsync);
+    }
+
+    private async Task TrackCacheOperationAsync(Func<Task> operation)
+    {
+        if (_activeCacheTask is { IsCompleted: false })
+        {
+            SetStatus("正在执行另一项缓存操作，请稍候。");
+            return;
+        }
+
+        var task = operation();
+        _activeCacheTask = task;
+        try
+        {
+            await task;
+        }
+        catch (Exception ex)
+        {
+            ShowError("缓存操作失败", ex.Message);
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeCacheTask, task)) _activeCacheTask = null;
+        }
+    }
+
+    private async Task PersistCacheDirectoryAsync(string? directory)
+    {
+        var arguments = directory is null
+            ? new[] { "set-cache", "--default", "--json" }
+            : new[] { "set-cache", "--directory", directory, "--json" };
+        var result = await RunCliAsync(arguments, CancellationToken.None);
+        using var document = ParseLastJson(result);
+        if (result.ExitCode != 0 || document is null || !ReadOk(document.RootElement))
+        {
+            ShowCliFailure("无法保存缩略图缓存目录", result, document);
+            return;
+        }
+
+        await RefreshDiagnosticsAsync();
+        SetStatus(directory is null ? "已恢复默认缩略图缓存位置" : "缩略图缓存位置已保存");
+    }
+
+    private async Task ClearThumbnailCacheAsync()
+    {
+        ChooseCacheDirectoryButton.IsEnabled = false;
+        ResetCacheDirectoryButton.IsEnabled = false;
+        ClearThumbnailCacheButton.IsEnabled = false;
+        try
+        {
+            if (_thumbnailTask is { IsCompleted: false })
+            {
+                SetStatus("正在结束封面生成并清理缩略图缓存…");
+                await WaitForThumbnailAsync();
+                if (!_mediaOpened)
+                    PreviewPosterStatusText.Text = "封面缓存已清理；重新导入素材可重新生成。";
+            }
+
+            var result = await RunCliAsync(["clear-thumbnails", "--json"], CancellationToken.None);
+            using var document = ParseLastJson(result);
+            if (result.ExitCode != 0 || document is null || !ReadOk(document.RootElement))
+            {
+                ShowCliFailure("无法清理缩略图缓存", result, document);
+                await RefreshDiagnosticsAsync();
+                return;
+            }
+
+            var root = document.RootElement;
+            UpdateStorageDetail(root);
+            var deletedFiles = FindDouble(root, "deletedFiles") ?? 0;
+            var freedBytes = FindDouble(root, "freedBytes") ?? 0;
+            SetStatus($"已清理 {deletedFiles:F0} 个缩略图文件，释放 {FormatByteCount(freedBytes)}");
+        }
+        finally
+        {
+            var enabled = !_isClosing;
+            ChooseCacheDirectoryButton.IsEnabled = enabled;
+            ResetCacheDirectoryButton.IsEnabled = enabled;
+            ClearThumbnailCacheButton.IsEnabled = enabled;
+        }
+    }
 
     private async Task RefreshDiagnosticsAsync(bool restoreConfiguredPaths = false)
     {

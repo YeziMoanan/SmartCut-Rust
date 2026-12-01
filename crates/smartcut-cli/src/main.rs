@@ -97,9 +97,11 @@ fn run() -> Result<()> {
         "diagnostics" => media::diagnostics(&options)?,
         "probe" => media::probe_command(&options)?,
         "thumbnail" => media::thumbnail_command(&options)?,
+        "clear-thumbnails" => media::clear_thumbnails_command()?,
         "save-plan" => save_plan(&options)?,
         "list-jobs" => list_jobs()?,
         "load-plan" => load_plan(&options)?,
+        "set-cache" => set_cache(&options)?,
         "set-tools" => set_tools(&options)?,
         "export" => media::export(&options, parse_plan_file, store)?,
         other => bail!("未知命令: {other}。运行 smartcut-cli --help 查看用法。"),
@@ -122,6 +124,8 @@ fn print_help() {
          FFmpeg 与 ffprobe 由用户独立安装。本程序不会修改系统 PATH。",
         env!("CARGO_PKG_VERSION")
     );
+    println!("         smartcut-cli set-cache [--directory PATH | --default] [--json]");
+    println!("         smartcut-cli clear-thumbnails [--json]");
 }
 
 fn parse_options(args: Vec<String>) -> Result<BTreeMap<String, String>> {
@@ -132,7 +136,7 @@ fn parse_options(args: Vec<String>) -> Result<BTreeMap<String, String>> {
             bail!("无法识别的参数: {argument}");
         }
         let key = argument.trim_start_matches('-').to_owned();
-        if key == "json" {
+        if matches!(key.as_str(), "json" | "default") {
             options.insert(key, "true".to_owned());
         } else {
             let value = iter
@@ -358,9 +362,42 @@ fn set_tools(options: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
+fn set_cache(options: &BTreeMap<String, String>) -> Result<()> {
+    let reset_to_default = options.contains_key("default");
+    let supplied_directory = options.get("directory");
+    if reset_to_default == supplied_directory.is_some() {
+        bail!("请指定 --directory PATH 或 --default");
+    }
+
+    let cache_directory = if reset_to_default {
+        String::new()
+    } else {
+        let supplied = supplied_directory.expect("checked above");
+        let path = fs::canonicalize(supplied)
+            .with_context(|| format!("缓存目录不存在或无法定位: {supplied}"))?;
+        if !path.is_dir() {
+            bail!("缓存路径不是目录: {}", path.display());
+        }
+        path.to_string_lossy().into_owned()
+    };
+
+    store()?
+        .set_setting("thumbnail_cache_directory", &cache_directory)
+        .context("无法保存缩略图缓存目录")?;
+    println!("{}", serde_json::json!({ "ok": true }));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parser_accepts_cache_default_as_a_boolean_flag() {
+        let options = parse_options(vec!["--default".into(), "--json".into()]).unwrap();
+        assert_eq!(options.get("default").map(String::as_str), Some("true"));
+        assert_eq!(options.get("json").map(String::as_str), Some("true"));
+    }
 
     fn plan_request(schema_version: u32, audio_indices: Option<serde_json::Value>) -> PlanFile {
         let mut value = serde_json::json!({

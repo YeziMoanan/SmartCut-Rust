@@ -175,7 +175,7 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
     let (cache_directory, cache_bytes, cache_error) = match default_cache_directory() {
         Ok(directory) => {
             let (bytes, error) = cache_bytes_response(&directory);
-            (Some(directory.display().to_string()), bytes, error)
+            (Some(display_path(&directory)), bytes, error)
         }
         Err(error) => (
             None,
@@ -220,6 +220,13 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
 }
 
 fn default_cache_directory() -> Result<PathBuf> {
+    if let Some(directory) = store()?
+        .get_setting("thumbnail_cache_directory")
+        .context("无法读取缩略图缓存目录设置")?
+        .filter(|directory| !directory.trim().is_empty())
+    {
+        return Ok(PathBuf::from(directory));
+    }
     if let Some(base) = env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
         return Ok(PathBuf::from(base)
             .join("SmartCut-Rust")
@@ -230,6 +237,22 @@ fn default_cache_directory() -> Result<PathBuf> {
         .join("local-data")
         .join("cache")
         .join("thumbnails"))
+}
+
+fn display_path(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(unc_path) = value.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc_path}");
+        }
+        if let Some(drive_path) = value.strip_prefix(r"\\?\")
+            && drive_path.as_bytes().get(1) == Some(&b':')
+        {
+            return drive_path.to_owned();
+        }
+    }
+    value.into_owned()
 }
 
 fn cache_error(code: &str, message: String) -> serde_json::Value {
@@ -557,7 +580,49 @@ pub(crate) fn thumbnail_command(options: &BTreeMap<String, String>) -> Result<()
                 "cacheHit": cache_hit,
                 "sizeBytes": size_bytes
             },
-            "cacheDirectory": directory,
+            "cacheDirectory": display_path(&directory),
+            "cacheBytes": cache_bytes,
+            "cacheError": cache_error
+        })
+    );
+    Ok(())
+}
+
+fn clear_thumbnail_cache(directory: &Path) -> Result<(u64, u64)> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => {
+            return Err(error).with_context(|| format!("无法读取缓存目录 {}", directory.display()));
+        }
+    };
+    let mut deleted_files = 0_u64;
+    let mut freed_bytes = 0_u64;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("无法读取缓存目录 {}", directory.display()))?;
+        if !entry.file_type()?.is_file() || !is_cache_jpeg_name(&entry.file_name()) {
+            continue;
+        }
+        let size = entry.metadata()?.len();
+        let path = entry.path();
+        fs::remove_file(&path).with_context(|| format!("无法删除缩略图缓存 {}", path.display()))?;
+        deleted_files = deleted_files.saturating_add(1);
+        freed_bytes = freed_bytes.saturating_add(size);
+    }
+    Ok((deleted_files, freed_bytes))
+}
+
+pub(crate) fn clear_thumbnails_command() -> Result<()> {
+    let directory = default_cache_directory()?;
+    let (deleted_files, freed_bytes) = clear_thumbnail_cache(&directory)?;
+    let (cache_bytes, cache_error) = cache_bytes_response(&directory);
+    println!(
+        "{}",
+        serde_json::json!({
+            "ok": true,
+            "cacheDirectory": display_path(&directory),
+            "deletedFiles": deleted_files,
+            "freedBytes": freed_bytes,
             "cacheBytes": cache_bytes,
             "cacheError": cache_error
         })
@@ -1640,6 +1705,19 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn displayed_cache_paths_hide_extended_windows_prefixes() {
+        assert_eq!(
+            display_path(Path::new(r"\\?\D:\cache\thumbnails")),
+            r"D:\cache\thumbnails"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\cache")),
+            r"\\server\share\cache"
+        );
+    }
+
     #[test]
     fn missing_cache_directory_has_zero_usage() {
         let directory = test_directory("missing-cache").join("not-created");
@@ -1648,6 +1726,30 @@ mod tests {
         assert_eq!(bytes, Some(0));
         assert_eq!(error.unwrap()["code"], "cache_directory_missing");
         fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cache_cleanup_removes_only_top_level_hash_named_jpegs() {
+        let directory = test_directory("thumbnail-clear");
+        let valid = directory.join(format!("{}.jpg", "a".repeat(64)));
+        let invalid = directory.join(format!("{}.jpg", "b".repeat(64)));
+        let temporary = directory.join(format!(".{}.tmp.jpg", "c".repeat(64)));
+        let unrelated = directory.join("notes.jpg");
+        let nested_directory = directory.join(format!("{}.jpg", "d".repeat(64)));
+        fs::write(&valid, [0xff, 0xd8, 0x00, 0xff, 0xd9]).unwrap();
+        fs::write(&invalid, b"partial").unwrap();
+        fs::write(&temporary, b"partial").unwrap();
+        fs::write(&unrelated, b"user file").unwrap();
+        fs::create_dir(&nested_directory).unwrap();
+        fs::write(nested_directory.join("keep.txt"), b"keep").unwrap();
+
+        assert_eq!(clear_thumbnail_cache(&directory).unwrap(), (2, 12));
+        assert!(!valid.exists());
+        assert!(!invalid.exists());
+        assert!(temporary.exists());
+        assert!(unrelated.exists());
+        assert!(nested_directory.join("keep.txt").exists());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
