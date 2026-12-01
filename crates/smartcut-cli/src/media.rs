@@ -427,6 +427,185 @@ fn thumbnail_temp_path(directory: &Path, key: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn audio_preview_temp_path() -> Result<PathBuf> {
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let directory = env::temp_dir().join("SmartCut-Rust").join("audio-preview");
+    fs::create_dir_all(&directory)
+        .with_context(|| format!("无法创建音轨试听临时目录 {}", directory.display()))?;
+    remove_stale_audio_previews(&directory)?;
+
+    for _ in 0..8 {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(
+            "smartcut-audio-preview-{}-{nonce}-{sequence}.wav",
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("无法创建音轨试听文件 {}", path.display()));
+            }
+        }
+    }
+    bail!("无法生成唯一的音轨试听临时文件名")
+}
+
+fn remove_stale_audio_previews(directory: &Path) -> Result<()> {
+    let expiration = SystemTime::now()
+        .checked_sub(Duration::from_secs(24 * 60 * 60))
+        .unwrap_or(UNIX_EPOCH);
+    for entry in fs::read_dir(directory)
+        .with_context(|| format!("无法读取音轨试听目录 {}", directory.display()))?
+    {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        if !file_type.is_file()
+            || !name
+                .to_string_lossy()
+                .starts_with("smartcut-audio-preview-")
+            || entry
+                .path()
+                .extension()
+                .is_none_or(|extension| extension != "wav")
+        {
+            continue;
+        }
+        if entry
+            .metadata()?
+            .modified()
+            .is_ok_and(|modified| modified < expiration)
+        {
+            fs::remove_file(entry.path())
+                .with_context(|| format!("无法清理过期音轨试听文件 {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn is_pcm_wav(path: &Path) -> Result<bool> {
+    let metadata = fs::metadata(path)?;
+    if !(44..=1_000_000).contains(&metadata.len()) {
+        return Ok(false);
+    }
+    let mut header = [0_u8; 12];
+    let mut file = fs::File::open(path)?;
+    file.read_exact(&mut header)?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return Ok(false);
+    }
+    let mut format = [0_u8; 24];
+    file.read_exact(&mut format)?;
+    Ok(u16::from_le_bytes([format[8], format[9]]) == 1
+        && u16::from_le_bytes([format[10], format[11]]) == 2
+        && u32::from_le_bytes([format[12], format[13], format[14], format[15]]) == 48_000
+        && u16::from_le_bytes([format[22], format[23]]) == 16)
+}
+
+fn bounded_preview_duration_ms(
+    start_ms: u64,
+    requested_ms: u64,
+    source_duration: f64,
+) -> Result<u64> {
+    if !(1..=5_000).contains(&requested_ms) {
+        bail!("参数 --duration-ms 范围必须是 1 至 5000 毫秒");
+    }
+    let start_seconds = start_ms as f64 / 1_000.0;
+    if !source_duration.is_finite() || start_seconds >= source_duration {
+        bail!("试听起点超出素材时长");
+    }
+    let available_ms = ((source_duration - start_seconds) * 1_000.0).floor() as u64;
+    let duration_ms = requested_ms.min(available_ms);
+    if duration_ms == 0 {
+        bail!("试听起点之后没有可播放的音频");
+    }
+    Ok(duration_ms)
+}
+
+pub(crate) fn audio_preview_command(options: &BTreeMap<String, String>) -> Result<()> {
+    let input = PathBuf::from(option(options, "input")?);
+    let stream_index = option(options, "stream-index")?
+        .parse::<u32>()
+        .context("参数 --stream-index 必须是非负整数")?;
+    let start_ms = option(options, "start-ms")?
+        .parse::<u64>()
+        .context("参数 --start-ms 必须是非负整数毫秒")?;
+    let requested_ms = options
+        .get("duration-ms")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .context("参数 --duration-ms 必须是整数毫秒")
+        })
+        .transpose()?
+        .unwrap_or(5_000);
+    if !(1..=5_000).contains(&requested_ms) {
+        bail!("参数 --duration-ms 范围必须是 1 至 5000 毫秒");
+    }
+
+    let source = fs::canonicalize(&input)
+        .with_context(|| format!("素材不存在或无法定位: {}", input.display()))?;
+    let ffmpeg = require_tool(options, "ffmpeg", "ffmpeg_path")?;
+    let ffprobe = require_tool(options, "ffprobe", "ffprobe_path")?;
+    let (source_media, source_duration) = probe_file(&source, &ffprobe)?;
+    resolve_audio_ordinals(&source_media, Some(&[stream_index]))?;
+    let duration_ms = bounded_preview_duration_ms(start_ms, requested_ms, source_duration)?;
+    let output_path = audio_preview_temp_path()?;
+    let mut temporary_files = TemporaryFiles::new(vec![output_path.clone()]);
+
+    let seek = format!("{:.3}", start_ms as f64 / 1_000.0);
+    let duration = format!("{:.3}", duration_ms as f64 / 1_000.0);
+    let stream = format!("0:{stream_index}");
+    let mut command = Command::new(&ffmpeg);
+    command
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            &seek,
+            "-i",
+        ])
+        .arg(&source)
+        .args(["-map", &stream, "-vn", "-sn", "-dn", "-t", &duration])
+        .args(["-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "wav"])
+        .arg(&output_path);
+
+    let cancel = cancellation_receiver();
+    let (status, stderr_tail) = run_thumbnail_process(&mut command, &cancel, &ffmpeg)?;
+    if !status.success() {
+        bail!(
+            "FFmpeg 生成音轨试听失败（退出码 {:?}）：{}",
+            status.code(),
+            stderr_tail
+        );
+    }
+    if !is_pcm_wav(&output_path)? {
+        bail!("FFmpeg 没有生成有效的试听 WAV 文件");
+    }
+    temporary_files.preserve();
+    println!(
+        "{}",
+        serde_json::json!({
+            "ok": true,
+            "preview": {
+                "path": output_path,
+                "streamIndex": stream_index,
+                "startMs": start_ms,
+                "durationMs": duration_ms
+            }
+        })
+    );
+    Ok(())
+}
+
 fn run_thumbnail_process(
     command: &mut Command,
     cancel: &Receiver<()>,
@@ -818,6 +997,9 @@ fn export_inner(
     let ffprobe = require_tool(options, "ffprobe", "ffprobe_path")?;
     check_cancelled(cancel)?;
     let (source_media, source_duration) = probe_file(&source, &ffprobe)?;
+    if let Some(stream_index) = plan.analysis_audio_stream_index {
+        resolve_audio_ordinals(&source_media, Some(&[stream_index]))?;
+    }
     let source_tolerance = frame_tolerance(&source_media, 1);
     let planned_source_duration = plan.time_base.ticks_to_seconds(plan.source_duration_ticks);
     if (source_duration - planned_source_duration).abs() > source_tolerance {
@@ -1187,6 +1369,10 @@ impl TemporaryFiles {
     fn new(paths: Vec<PathBuf>) -> Self {
         Self(paths)
     }
+
+    fn preserve(&mut self) {
+        self.0.clear();
+    }
 }
 
 impl Drop for TemporaryFiles {
@@ -1456,6 +1642,7 @@ mod tests {
             revision: 1,
             keep: vec![TimeRange::new(0, 2_000), TimeRange::new(5_000, 7_000)],
             output_audio_stream_indices: Some(vec![]),
+            analysis_audio_stream_index: None,
             subtitles: Vec::new(),
             output_path: None,
             srt_path: None,
@@ -1759,6 +1946,39 @@ mod tests {
         assert!(temporary.exists());
         drop(TemporaryFiles::new(vec![temporary.clone()]));
         assert!(!temporary.exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn audio_preview_duration_is_bounded_and_clamped_to_source_end() {
+        assert_eq!(
+            bounded_preview_duration_ms(1_000, 5_000, 20.0).unwrap(),
+            5_000
+        );
+        assert_eq!(
+            bounded_preview_duration_ms(19_000, 5_000, 20.0).unwrap(),
+            1_000
+        );
+        assert!(bounded_preview_duration_ms(20_000, 1_000, 20.0).is_err());
+        assert!(bounded_preview_duration_ms(0, 5_001, 20.0).is_err());
+        assert!(bounded_preview_duration_ms(0, 0, 20.0).is_err());
+    }
+
+    #[test]
+    fn audio_preview_accepts_only_a_small_pcm_wave() {
+        let directory = test_directory("audio-preview-wav");
+        let wav = directory.join("preview.wav");
+        let mut contents = vec![0_u8; 48];
+        contents[0..4].copy_from_slice(b"RIFF");
+        contents[8..12].copy_from_slice(b"WAVE");
+        contents[20..22].copy_from_slice(&1_u16.to_le_bytes());
+        contents[22..24].copy_from_slice(&2_u16.to_le_bytes());
+        contents[24..28].copy_from_slice(&48_000_u32.to_le_bytes());
+        contents[34..36].copy_from_slice(&16_u16.to_le_bytes());
+        fs::write(&wav, contents).unwrap();
+        assert!(is_pcm_wav(&wav).unwrap());
+        fs::write(&wav, b"not a wave file; contents long enough to read").unwrap();
+        assert!(!is_pcm_wav(&wav).unwrap());
         fs::remove_dir_all(directory).unwrap();
     }
 

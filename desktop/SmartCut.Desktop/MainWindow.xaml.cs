@@ -37,10 +37,16 @@ public partial class MainWindow : Window
     private readonly SemaphoreSlim _draftSaveLock = new(1, 1);
     private CancellationTokenSource? _exportCancellation;
     private CancellationTokenSource? _thumbnailCancellation;
+    private CancellationTokenSource? _analysisPreviewCancellation;
     private Task? _thumbnailTask;
+    private Task? _analysisPreviewTask;
     private Task? _activeCacheTask;
     private Task? _activeExportTask;
     private string? _sourcePath;
+    private string? _analysisPreviewPath;
+    private AudioTrackDraft? _analysisPreviewTrack;
+    private MediaPlayer? _analysisPreviewPlayer;
+    private int _analysisPreviewGeneration;
     private string? _jobId;
     private string? _stateDirectory;
     private string? _databasePath;
@@ -84,7 +90,7 @@ public partial class MainWindow : Window
         if (_allowClose)
         {
             _isClosing = true;
-            StopPreview();
+            await StopPreviewAsync();
             return;
         }
 
@@ -121,7 +127,7 @@ public partial class MainWindow : Window
             _isClosing = true;
             ExportStatusText.Text = "正在取消导出并等待 Rust 核心退出…";
             _exportCancellation?.Cancel();
-            StopPreview();
+            await StopPreviewAsync();
             try
             {
                 await activeExport;
@@ -164,7 +170,7 @@ public partial class MainWindow : Window
                 }
             }
             _isClosing = true;
-            StopPreview();
+            await StopPreviewAsync();
             await WaitForThumbnailAsync();
             _allowClose = true;
             Close();
@@ -172,14 +178,15 @@ public partial class MainWindow : Window
         }
 
         _isClosing = true;
-        StopPreview();
+        await StopPreviewAsync();
     }
 
-    private void StopPreview()
+    private async Task StopPreviewAsync()
     {
         _thumbnailCancellation?.Cancel();
         _previewTimer.Stop();
         try { PreviewElement.Stop(); } catch (InvalidOperationException) { }
+        await StopAudioPreviewAsync();
     }
 
     private async Task WaitForThumbnailAsync()
@@ -314,6 +321,7 @@ public partial class MainWindow : Window
         SetStatus("正在读取媒体流…");
         try
         {
+            await StopAudioPreviewAsync();
             var args = WithToolPaths(["probe", "--input", path, "--json"]);
             var result = await RunCliAsync(args, CancellationToken.None);
             using var document = ParseLastJson(result);
@@ -561,10 +569,243 @@ public partial class MainWindow : Window
 
     private async void AudioTrack_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName != nameof(AudioTrackDraft.IsSelected)) return;
-        UpdateAudioTrackSelectionSummary();
+        if (e.PropertyName == nameof(AudioTrackDraft.IsSelected))
+            UpdateAudioTrackSelectionSummary();
+
+        if (e.PropertyName == nameof(AudioTrackDraft.IsAnalysisSelected)
+            && sender is AudioTrackDraft { IsAnalysisSelected: true } selectedTrack)
+        {
+            _suppressAudioSelectionEvents = true;
+            try
+            {
+                foreach (var track in AudioTracks)
+                    track.IsAnalysisSelected = ReferenceEquals(track, selectedTrack);
+            }
+            finally
+            {
+                _suppressAudioSelectionEvents = false;
+            }
+            await StopAudioPreviewAsync();
+        }
+        else if (e.PropertyName == nameof(AudioTrackDraft.IsAnalysisSelected))
+        {
+            return;
+        }
+
         if (_suppressAudioSelectionEvents || string.IsNullOrWhiteSpace(_sourcePath)) return;
-        await SaveDraftQuietlyAsync();
+        if (e.PropertyName is nameof(AudioTrackDraft.IsSelected) or nameof(AudioTrackDraft.IsAnalysisSelected))
+            await SaveDraftQuietlyAsync();
+    }
+
+    private async void PreviewAudioTrack_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: AudioTrackDraft track }) return;
+        if (ReferenceEquals(_analysisPreviewTrack, track) && track.IsPreviewing)
+        {
+            await StopAudioPreviewAsync();
+            SetStatus("音轨试听已停止");
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(_sourcePath) || _durationSeconds <= 0 || _isImporting || _isClosing)
+            return;
+        if (_activeExportTask is { IsCompleted: false })
+        {
+            SetStatus("导出期间无法试听音轨");
+            return;
+        }
+
+        await StopAudioPreviewAsync();
+        var generation = ++_analysisPreviewGeneration;
+        var cancellation = new CancellationTokenSource();
+        _analysisPreviewCancellation = cancellation;
+        _analysisPreviewTrack = track;
+        track.IsPreviewing = true;
+
+        var sourcePath = _sourcePath;
+        var startMs = Math.Max(0L, (long)Math.Round(SeekSlider.Value * 1_000, MidpointRounding.AwayFromZero));
+        var maximumStart = Math.Max(0L, (long)Math.Floor(_durationSeconds * 1_000) - 1);
+        startMs = Math.Min(startMs, maximumStart);
+        if (_mediaOpened)
+        {
+            try { PreviewElement.Pause(); } catch (InvalidOperationException) { }
+            PlayButton.Content = "▶";
+            _previewTimer.Stop();
+        }
+        SetStatus($"正在准备 A{track.Number} 音轨试听…");
+
+        try
+        {
+            var arguments = WithToolPaths([
+                "audio-preview", "--input", sourcePath,
+                "--stream-index", track.StreamIndex.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "--start-ms", startMs.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "--duration-ms", "5000", "--json",
+            ]);
+            var request = RunCliAsync(arguments, cancellation.Token);
+            _analysisPreviewTask = request;
+            var result = await request;
+            if (!IsCurrentAudioPreview(generation, track))
+            {
+                using var staleDocument = ParseLastJson(result);
+                if (staleDocument is not null)
+                {
+                    var removed = await DeleteManagedAudioPreviewAsync(ReadAudioPreviewPath(staleDocument.RootElement));
+                    if (!removed && !_isClosing) SetStatus("试听文件仍被占用，超过 24 小时后会在下次试听时清理");
+                }
+                return;
+            }
+
+            using var document = ParseLastJson(result);
+            if (result.ExitCode != 0 || document is null || !ReadOk(document.RootElement))
+            {
+                var error = FindObject(document?.RootElement ?? default, "error");
+                var message = error is { } errorObject ? FindString(errorObject, "message") : null;
+                SetStatus($"A{track.Number} 试听失败：{message ?? "检查 FFmpeg/ffprobe 配置后重试"}");
+                await StopAudioPreviewAsync();
+                return;
+            }
+
+            var previewPath = ReadAudioPreviewPath(document.RootElement);
+            if (!IsManagedAudioPreviewPath(previewPath) || !File.Exists(previewPath))
+                throw new InvalidDataException("Rust CLI 没有返回应用临时目录中的试听文件。");
+            _analysisPreviewPath = previewPath;
+
+            var player = new MediaPlayer();
+            _analysisPreviewPlayer = player;
+            player.MediaOpened += (_, _) =>
+            {
+                if (!IsCurrentAudioPreview(generation, track) || !ReferenceEquals(_analysisPreviewPlayer, player)) return;
+                player.Play();
+                SetStatus($"正在试听 A{track.Number} · 从 {FormatClock(startMs / 1_000d)} 开始");
+            };
+            player.MediaEnded += (_, _) => Dispatcher.BeginInvoke(async () =>
+            {
+                if (!IsCurrentAudioPreview(generation, track) || !ReferenceEquals(_analysisPreviewPlayer, player)) return;
+                await StopAudioPreviewAsync();
+                SetStatus($"A{track.Number} 试听完成");
+            }, DispatcherPriority.Background);
+            player.MediaFailed += (_, _) => Dispatcher.BeginInvoke(async () =>
+            {
+                if (!IsCurrentAudioPreview(generation, track) || !ReferenceEquals(_analysisPreviewPlayer, player)) return;
+                await StopAudioPreviewAsync();
+                SetStatus($"A{track.Number} 试听播放失败");
+            }, DispatcherPriority.Background);
+            player.Open(new Uri(previewPath, UriKind.Absolute));
+        }
+        catch (OperationCanceledException)
+        {
+            // A newer track, import, export, or window close cancelled this preview.
+        }
+        catch (Exception ex)
+        {
+            if (IsCurrentAudioPreview(generation, track))
+            {
+                SetStatus($"A{track.Number} 试听失败：{LimitText(ex.Message, 120)}");
+                await StopAudioPreviewAsync();
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_analysisPreviewTask, null))
+            {
+                cancellation.Dispose();
+            }
+            else if (_analysisPreviewTask.IsCompleted)
+            {
+                _analysisPreviewTask = null;
+                if (ReferenceEquals(_analysisPreviewCancellation, cancellation))
+                    _analysisPreviewCancellation = null;
+                cancellation.Dispose();
+            }
+        }
+    }
+
+    private bool IsCurrentAudioPreview(int generation, AudioTrackDraft track) =>
+        generation == _analysisPreviewGeneration && ReferenceEquals(_analysisPreviewTrack, track) && !_isClosing;
+
+    private static string? ReadAudioPreviewPath(JsonElement root)
+    {
+        var preview = FindObject(root, "preview");
+        return preview is { } value ? FindString(value, "path") : null;
+    }
+
+    private static bool IsManagedAudioPreviewPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !string.Equals(Path.GetExtension(path), ".wav", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var directory = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "SmartCut-Rust", "audio-preview"))
+                        + Path.DirectorySeparatorChar;
+        var fullPath = Path.GetFullPath(path);
+        return fullPath.StartsWith(directory, StringComparison.OrdinalIgnoreCase)
+               && Path.GetFileName(fullPath).StartsWith("smartcut-audio-preview-", StringComparison.Ordinal);
+    }
+
+    private async Task StopAudioPreviewAsync()
+    {
+        _analysisPreviewGeneration++;
+        var cancellation = _analysisPreviewCancellation;
+        _analysisPreviewCancellation = null;
+        cancellation?.Cancel();
+
+        var request = _analysisPreviewTask;
+        if (request is not null)
+        {
+            try { await request; }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                if (!_isClosing) SetStatus($"停止音轨试听时遇到错误：{LimitText(ex.Message, 100)}");
+            }
+            if (ReferenceEquals(_analysisPreviewTask, request)) _analysisPreviewTask = null;
+        }
+        cancellation?.Dispose();
+
+        var player = _analysisPreviewPlayer;
+        _analysisPreviewPlayer = null;
+        if (player is not null)
+        {
+            player.Stop();
+            player.Close();
+        }
+
+        var track = _analysisPreviewTrack;
+        _analysisPreviewTrack = null;
+        if (track is not null) track.IsPreviewing = false;
+
+        var path = _analysisPreviewPath;
+        _analysisPreviewPath = null;
+        if (!await DeleteManagedAudioPreviewAsync(path) && !_isClosing)
+            SetStatus("试听文件仍被占用，超过 24 小时后会在下次试听时清理");
+    }
+
+    private static async Task<bool> DeleteManagedAudioPreviewAsync(string? path)
+    {
+        if (!IsManagedAudioPreviewPath(path)) return true;
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            try
+            {
+                File.Delete(path!);
+                return true;
+            }
+            catch (IOException) when (attempt < 7)
+            {
+                await Task.Delay(100);
+            }
+            catch (UnauthorizedAccessException) when (attempt < 7)
+            {
+                await Task.Delay(100);
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+        return false;
     }
 
     private async void SelectAllAudioTracks_Click(object sender, RoutedEventArgs e) => await SetAudioTrackSelectionAsync(selected: true);
@@ -1051,6 +1292,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        await StopAudioPreviewAsync();
         _exportCancellation = new CancellationTokenSource();
         var cancellationToken = _exportCancellation.Token;
         ExportButton.IsEnabled = false;
@@ -1265,12 +1507,22 @@ public partial class MainWindow : Window
                 if (!imported) return;
             }
             _jobId = plan.JobId ?? job.Id;
+            var missingAnalysisTrack = plan.AnalysisAudioStreamIndex is { } savedAnalysisIndex
+                                       && AudioTracks.Count > 0
+                                       && AudioTracks.All(track => track.StreamIndex != savedAnalysisIndex);
+            var analysisStreamIndex = plan.AnalysisAudioStreamIndex is { } configuredAnalysisIndex
+                                      && AudioTracks.Any(track => track.StreamIndex == configuredAnalysisIndex)
+                ? configuredAnalysisIndex
+                : AudioTracks.FirstOrDefault()?.StreamIndex;
             _suppressAudioSelectionEvents = true;
             try
             {
                 var selectedAudioStreams = plan.OutputAudioStreamIndices;
                 foreach (var track in AudioTracks)
+                {
                     track.IsSelected = selectedAudioStreams is null || selectedAudioStreams.Contains(track.StreamIndex);
+                    track.IsAnalysisSelected = analysisStreamIndex == track.StreamIndex;
+                }
             }
             finally
             {
@@ -1285,7 +1537,9 @@ public partial class MainWindow : Window
                 Subtitles.Add(new SubtitleDraft { StartSeconds = subtitle.StartSeconds, EndSeconds = subtitle.EndSeconds, Text = subtitle.Text });
             if (!string.IsNullOrWhiteSpace(plan.OutputPath)) OutputPathBox.Text = plan.OutputPath;
             RefreshKeepSummary();
-            SetStatus($"已恢复 {job.Title} 的剪辑计划");
+            SetStatus(missingAnalysisTrack
+                ? $"已恢复 {job.Title} 的剪辑计划；原分析轨已不存在，已改用 A1"
+                : $"已恢复 {job.Title} 的剪辑计划");
         }
         catch (Exception ex)
         {
@@ -1408,7 +1662,7 @@ public partial class MainWindow : Window
         _jobId = id;
         var path = Path.Combine(directory, $"plan-{id}.json");
         var plan = new PlanDto(
-            SchemaVersion: 2,
+            SchemaVersion: 3,
             JobId: id,
             SourcePath: _sourcePath,
             DurationSeconds: _durationSeconds,
@@ -1422,7 +1676,8 @@ public partial class MainWindow : Window
                 .ThenBy(subtitle => subtitle.EndSeconds)
                 .Select(subtitle => new SubtitleDto(subtitle.StartSeconds, subtitle.EndSeconds, subtitle.Text)).ToArray(),
             OutputAudioStreamIndices: AudioTracks.Where(track => track.IsSelected)
-                .Select(track => track.StreamIndex).ToArray());
+                .Select(track => track.StreamIndex).ToArray(),
+            AnalysisAudioStreamIndex: AudioTracks.FirstOrDefault(track => track.IsAnalysisSelected)?.StreamIndex);
 
         var tempPath = path + ".tmp";
         await File.WriteAllTextAsync(tempPath, JsonSerializer.Serialize(plan, JsonOptions));
@@ -1870,7 +2125,14 @@ public partial class MainWindow : Window
             var codec = FindString(item, "codecName", "codec_name", "codec") ?? "编码未知";
             var sampleRate = FindString(item, "sampleRate", "sample_rate");
             var title = FindString(item, "title");
-            tracks.Add(new AudioTrackDraft(streamIndex, tracks.Count + 1, codec, channelDescription, sampleRate, title));
+            tracks.Add(new AudioTrackDraft(
+                streamIndex,
+                tracks.Count + 1,
+                codec,
+                channelDescription,
+                sampleRate,
+                title,
+                isAnalysisSelected: tracks.Count == 0));
         }
 
         return tracks;
@@ -1988,7 +2250,8 @@ public partial class MainWindow : Window
         string SrtPath,
         IReadOnlyList<KeepDto> Keep,
         IReadOnlyList<SubtitleDto> Subtitles,
-        IReadOnlyList<uint>? OutputAudioStreamIndices);
+        IReadOnlyList<uint>? OutputAudioStreamIndices,
+        uint? AnalysisAudioStreamIndex = null);
     private sealed record KeepDto(double StartSeconds, double EndSeconds);
     private sealed record SubtitleDto(double StartSeconds, double EndSeconds, string Text);
     private sealed record ExportWarning(

@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(crate) const SCHEMA_VERSION: u32 = 2;
+pub(crate) const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +24,8 @@ pub(crate) struct PlanFile {
     pub(crate) keep: Vec<SecondsRange>,
     #[serde(default)]
     pub(crate) output_audio_stream_indices: Option<Vec<u32>>,
+    #[serde(default)]
+    pub(crate) analysis_audio_stream_index: Option<u32>,
     pub(crate) subtitles: Vec<SecondsCue>,
 }
 
@@ -53,6 +55,7 @@ struct CliPlan {
     srt_path: Option<String>,
     keep: Vec<SecondsRangeOut>,
     output_audio_stream_indices: Option<Vec<u32>>,
+    analysis_audio_stream_index: Option<u32>,
     subtitles: Vec<SecondsCueOut>,
 }
 
@@ -97,6 +100,7 @@ fn run() -> Result<()> {
         "diagnostics" => media::diagnostics(&options)?,
         "probe" => media::probe_command(&options)?,
         "thumbnail" => media::thumbnail_command(&options)?,
+        "audio-preview" => media::audio_preview_command(&options)?,
         "clear-thumbnails" => media::clear_thumbnails_command()?,
         "save-plan" => save_plan(&options)?,
         "list-jobs" => list_jobs()?,
@@ -116,6 +120,7 @@ fn print_help() {
          smartcut-cli diagnostics [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
          smartcut-cli probe --input FILE [--ffprobe PATH] [--json]\n\
          smartcut-cli thumbnail --input FILE --time-ms N [--width PX] [--height PX] [--ffmpeg PATH] [--json]\n\
+         smartcut-cli audio-preview --input FILE --stream-index N --start-ms N [--duration-ms N] [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
          smartcut-cli save-plan --plan FILE [--json]\n\
          smartcut-cli list-jobs [--json]\n\
          smartcut-cli load-plan --id JOB_ID [--json]\n\
@@ -126,6 +131,9 @@ fn print_help() {
     );
     println!("         smartcut-cli set-cache [--directory PATH | --default] [--json]");
     println!("         smartcut-cli clear-thumbnails [--json]");
+    println!(
+        "         audio-preview 最长 5000 ms，只输出临时 PCM WAV；使用 --json 返回试听文件位置。"
+    );
 }
 
 fn parse_options(args: Vec<String>) -> Result<BTreeMap<String, String>> {
@@ -214,7 +222,7 @@ pub(crate) fn parse_plan_file(path: &Path) -> Result<(PlanFile, EditPlan)> {
 }
 
 fn ensure_supported_schema(schema_version: u32) -> Result<()> {
-    if !matches!(schema_version, 1 | SCHEMA_VERSION) {
+    if !matches!(schema_version, 1 | 2 | SCHEMA_VERSION) {
         bail!("不支持剪辑计划版本 {schema_version}");
     }
     Ok(())
@@ -254,6 +262,7 @@ fn to_core_plan(request: &PlanFile) -> Result<EditPlan> {
         revision: 1,
         keep,
         output_audio_stream_indices: request.output_audio_stream_indices.clone(),
+        analysis_audio_stream_index: request.analysis_audio_stream_index,
         subtitles,
         output_path: request
             .output_path
@@ -298,6 +307,7 @@ fn from_core_plan(plan: &EditPlan, output: Option<PathBuf>, srt: Option<PathBuf>
             })
             .collect(),
         output_audio_stream_indices: plan.output_audio_stream_indices.clone(),
+        analysis_audio_stream_index: plan.analysis_audio_stream_index,
         subtitles: plan
             .subtitles
             .iter()
@@ -420,8 +430,9 @@ mod tests {
     fn reads_legacy_and_current_plan_schemas() {
         ensure_supported_schema(1).unwrap();
         ensure_supported_schema(SCHEMA_VERSION).unwrap();
-        assert!(ensure_supported_schema(3).is_err());
-        assert_eq!(SCHEMA_VERSION, 2);
+        ensure_supported_schema(2).unwrap();
+        assert!(ensure_supported_schema(4).is_err());
+        assert_eq!(SCHEMA_VERSION, 3);
     }
 
     #[test]
@@ -444,6 +455,21 @@ mod tests {
         assert_eq!(
             to_core_plan(&request).unwrap().output_audio_stream_indices,
             Some(vec![])
+        );
+
+        let value = serde_json::json!({
+            "schemaVersion": 3,
+            "jobId": "job-test",
+            "sourcePath": "clip.mp4",
+            "durationSeconds": 10.0,
+            "keep": [{"startSeconds": 0.0, "endSeconds": 5.0}],
+            "subtitles": [],
+            "analysisAudioStreamIndex": 4
+        });
+        let request: PlanFile = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            to_core_plan(&request).unwrap().analysis_audio_stream_index,
+            Some(4)
         );
     }
 }

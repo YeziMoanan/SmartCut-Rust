@@ -242,24 +242,35 @@
                             <TextBlock x:Name="MediaPathText" Text="素材位置：未选择" TextWrapping="Wrap" FontSize="9" Foreground="#777E8B" Margin="0,5,0,0" />
                             <Grid Margin="0,13,0,5">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                <TextBlock Text="交付音轨" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
+                                <TextBlock Text="音轨" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                     <TextBlock x:Name="AudioTrackSelectionSummary" Text="0 / 0 已选择" FontSize="9" Foreground="#858B98" VerticalAlignment="Center" Margin="0,0,8,0" />
                                     <Button x:Name="SelectAllAudioTracksButton" Content="全选" Style="{StaticResource ActionButton}" Padding="6,3" FontSize="9" Click="SelectAllAudioTracks_Click" />
                                     <Button x:Name="ClearAudioTracksButton" Content="清空" Style="{StaticResource ActionButton}" Padding="6,3" FontSize="9" Margin="4,0,0,0" Click="ClearAudioTracks_Click" />
                                 </StackPanel>
                             </Grid>
-                            <TextBlock x:Name="AudioTracksEmptyText" Text="导入带音轨的视频后，可选择要保留的音轨。" TextWrapping="Wrap" FontSize="10" Foreground="#858B98" Margin="0,0,0,6" />
+                            <TextBlock x:Name="AudioTracksEmptyText" Text="导入带音轨的视频后，可试听并选择分析轨，也可独立选择成片保留的音轨。" TextWrapping="Wrap" FontSize="10" Foreground="#858B98" Margin="0,0,0,6" />
                             <ItemsControl x:Name="AudioTracksList" ItemsSource="{Binding AudioTracks}">
                                 <ItemsControl.ItemTemplate><DataTemplate>
                                     <Border CornerRadius="10" Background="#F7F8FB" Padding="8,7" Margin="0,0,0,5">
-                                        <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                  VerticalContentAlignment="Center">
-                                            <StackPanel Margin="3,0,0,0">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                            <CheckBox Grid.Column="0" Content="成片" FontSize="9"
+                                                      IsChecked="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                      VerticalContentAlignment="Center" ToolTip="控制该音轨是否写入成片" AutomationProperties.Name="成片保留此音轨" />
+                                            <StackPanel Grid.Column="1" Margin="7,0,4,0" VerticalAlignment="Center">
                                                 <TextBlock Text="{Binding Number, StringFormat=A{0}}" FontSize="10" FontWeight="SemiBold" Foreground="#303642" />
                                                 <TextBlock Text="{Binding Metadata}" FontSize="9" Foreground="#777E8B" TextWrapping="Wrap" Margin="0,2,0,0" />
                                             </StackPanel>
-                                        </CheckBox>
+                                            <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                                <RadioButton Content="分析轨" GroupName="AnalysisAudioTrack"
+                                                             IsChecked="{Binding IsAnalysisSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                             FontSize="9" ToolTip="选择用于后续转写与内容分析的音轨" />
+                                                <Button Content="{Binding PreviewButtonText}" Style="{StaticResource ActionButton}"
+                                                        Padding="6,3" FontSize="9" Margin="0,4,0,0"
+                                                        Click="PreviewAudioTrack_Click" />
+                                            </StackPanel>
+                                        </Grid>
                                     </Border>
                                 </DataTemplate></ItemsControl.ItemTemplate>
                             </ItemsControl>

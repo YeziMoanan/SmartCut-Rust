@@ -104,6 +104,9 @@ pub struct EditPlan {
     /// `Some([])` intentionally exports no audio.
     #[serde(default)]
     pub output_audio_stream_indices: Option<Vec<u32>>,
+    /// Global ffprobe stream index used for content analysis.
+    #[serde(default)]
+    pub analysis_audio_stream_index: Option<u32>,
     #[serde(default)]
     pub subtitles: Vec<SubtitleCue>,
     #[serde(default)]
@@ -115,7 +118,7 @@ pub struct EditPlan {
 impl EditPlan {
     /// Validate the source bounds and ordered, non-overlapping keep ranges.
     pub fn validate(&self) -> Result<(), PlanError> {
-        if !matches!(self.schema_version, 1 | 2) {
+        if !matches!(self.schema_version, 1..=3) {
             return Err(PlanError::UnsupportedSchema(self.schema_version));
         }
         if self.job_id.trim().is_empty() {
@@ -298,6 +301,7 @@ mod tests {
             revision: 0,
             keep: vec![TimeRange::new(1_000, 3_000), TimeRange::new(8_000, 10_000)],
             output_audio_stream_indices: None,
+            analysis_audio_stream_index: None,
             subtitles: vec![SubtitleCue::new(8_500, 9_500, "你好")],
             output_path: None,
             srt_path: None,
@@ -330,8 +334,8 @@ mod tests {
         let mut plan = sample_plan();
         plan.schema_version = 2;
         plan.validate().unwrap();
-        plan.schema_version = 3;
-        assert_eq!(plan.validate(), Err(PlanError::UnsupportedSchema(3)));
+        plan.schema_version = 4;
+        assert_eq!(plan.validate(), Err(PlanError::UnsupportedSchema(4)));
     }
 
     #[test]
@@ -343,10 +347,13 @@ mod tests {
             .remove("outputAudioStreamIndices");
         let legacy: EditPlan = serde_json::from_value(legacy_value).unwrap();
         assert_eq!(legacy.output_audio_stream_indices, None);
+        assert_eq!(legacy.analysis_audio_stream_index, None);
         let mut explicit_none = sample_plan();
         explicit_none.output_audio_stream_indices = Some(vec![]);
+        explicit_none.analysis_audio_stream_index = Some(4);
         let value = serde_json::to_value(explicit_none).unwrap();
         assert_eq!(value["outputAudioStreamIndices"], serde_json::json!([]));
+        assert_eq!(value["analysisAudioStreamIndex"], 4);
     }
 
     #[test]

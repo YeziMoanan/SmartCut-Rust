@@ -6,8 +6,10 @@ namespace SmartCut.Desktop.Models;
 public sealed class AudioTrackDraft : INotifyPropertyChanged
 {
     private bool _isSelected;
+    private bool _isAnalysisSelected;
+    private bool _isPreviewing;
 
-    public AudioTrackDraft(uint streamIndex, int number, string codec, string channelDescription, string? sampleRate, string? title)
+    public AudioTrackDraft(uint streamIndex, int number, string codec, string channelDescription, string? sampleRate, string? title, bool isAnalysisSelected)
     {
         StreamIndex = streamIndex;
         Number = number;
@@ -15,6 +17,7 @@ public sealed class AudioTrackDraft : INotifyPropertyChanged
         ChannelDescription = channelDescription;
         SampleRate = sampleRate;
         Title = title;
+        _isAnalysisSelected = isAnalysisSelected;
         _isSelected = true;
     }
 
@@ -35,6 +38,31 @@ public sealed class AudioTrackDraft : INotifyPropertyChanged
             OnPropertyChanged();
         }
     }
+
+    public bool IsAnalysisSelected
+    {
+        get => _isAnalysisSelected;
+        set
+        {
+            if (_isAnalysisSelected == value) return;
+            _isAnalysisSelected = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public bool IsPreviewing
+    {
+        get => _isPreviewing;
+        set
+        {
+            if (_isPreviewing == value) return;
+            _isPreviewing = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(PreviewButtonText));
+        }
+    }
+
+    public string PreviewButtonText => IsPreviewing ? "停止" : "试听 5 秒";
 
     public string Metadata => string.Join("  ·  ", new[]
     {
