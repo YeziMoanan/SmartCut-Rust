@@ -35,6 +35,8 @@ jobs:
         run: cargo test --locked --workspace
       - name: Build WPF application
         run: dotnet build desktop/SmartCut.Desktop/SmartCut.Desktop.csproj -c Release
+      - name: Verify caption word times and legacy evidence
+        run: dotnet run --project tests/captions/CaptionChecks.csproj -c Release
       - name: Build desktop CLI and Premiere bridge
         run: cargo build --locked --workspace
       - name: Provision verified external FFmpeg tools for tests

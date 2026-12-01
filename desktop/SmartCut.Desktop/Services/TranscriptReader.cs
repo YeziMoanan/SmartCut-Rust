@@ -8,7 +8,7 @@ internal sealed record TranscriptEvidence(string Language, TranscriptSegmentDraf
 
 internal static class TranscriptReader
 {
-    // Mirror the Rust evidence limits. Only the four columns displayed by the desktop outlive parsing.
+    // Keep word evidence for caption review; discard the parsed JSON after loading.
     private const long MaxResultBytes = 64L * 1024 * 1024;
     private const int MaxSegments = 200_000;
 
@@ -34,8 +34,28 @@ internal static class TranscriptReader
             var text = segment.GetProperty("text").GetString();
             if (start < 0 || end <= start || string.IsNullOrWhiteSpace(text))
                 throw new InvalidDataException($"第 {index + 1} 段转写缺少有效时间或文字。");
-            rows[index++] = new TranscriptSegmentDraft(start / 1000d, end / 1000d, text, segment.GetProperty("words").GetArrayLength());
+            var words = ReadWords(segment, out var wordCount);
+            rows[index++] = new TranscriptSegmentDraft(start / 1000d, end / 1000d, text, wordCount, words);
         }
         return new TranscriptEvidence(root.GetProperty("language").GetString() ?? "语言未知", rows);
     }, token);
+
+    private static TimedWord[]? ReadWords(JsonElement segment, out int count)
+    {
+        count = 0;
+        if (!segment.TryGetProperty("words", out var list) || list.ValueKind != JsonValueKind.Array) return null;
+        count = list.GetArrayLength();
+        var words = new TimedWord[count];
+        var index = 0;
+        foreach (var entry in list.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object
+                || !entry.TryGetProperty("startMs", out var start) || start.ValueKind != JsonValueKind.Number || !start.TryGetInt64(out var startMs)
+                || !entry.TryGetProperty("endMs", out var end) || end.ValueKind != JsonValueKind.Number || !end.TryGetInt64(out var endMs)
+                || !entry.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String)
+                return null;
+            words[index++] = new TimedWord(startMs, endMs, text.GetString()!);
+        }
+        return words;
+    }
 }

@@ -245,17 +245,22 @@ public partial class MainWindow
     private async void AddTranscriptSubtitles_Click(object sender, RoutedEventArgs e)
     {
         if (!AddTranscriptSubtitlesButton.IsEnabled) return;
+        CommitGridEdits();
         var existing = Subtitles.Select(s => (s.StartSeconds, s.EndSeconds, s.Text)).ToHashSet();
+        var edges = Keeps.SelectMany(k => new[] { k.StartSeconds, k.EndSeconds })
+            .Concat(_manualLocks.SelectMany(k => new[] { k.StartSeconds, k.EndSeconds }))
+            .Select(seconds => (long)Math.Round(seconds * 1000)).Distinct().Order().ToArray();
         var additions = TranscriptsGrid.SelectedItems.OfType<TranscriptSegmentDraft>()
+            .Where(s => !existing.Contains((s.StartSeconds, s.EndSeconds, s.Text)))
+            .SelectMany(s => CaptionBreaker.Split(s, edges))
             .Where(s => existing.Add((s.StartSeconds, s.EndSeconds, s.Text)))
             .Select(s => new SubtitleDraft { StartSeconds = s.StartSeconds, EndSeconds = s.EndSeconds, Text = s.Text }).ToArray();
         if (additions.Length > 0)
         {
-            CommitGridEdits();
             Subtitles.ReplaceAll(Subtitles.Concat(additions).OrderBy(s => s.StartSeconds).ThenBy(s => s.EndSeconds).ToArray());
         }
         TranscriptsGrid.SelectedItems.Clear();
-        SetStatus(additions.Length == 0 ? "选中片段已在字幕列表中" : $"已将 {additions.Length} 段转写加入字幕");
+        SetStatus(additions.Length == 0 ? "选中片段已在字幕列表中" : $"已加入 {additions.Length} 条字幕，可复听并调整。");
         if (additions.Length > 0) await SaveDraftQuietlyAsync();
     }
 }
