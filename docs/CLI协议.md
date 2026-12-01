@@ -1,6 +1,6 @@
 # 桌面与 Rust CLI 协议
 
-桌面端不直接写任务数据库。剪辑和导出使用 JSON 计划文件，媒体探测和识别使用独立的 CLI 命令。Rust CLI 校验参数并负责所有 SQLite 写入。进程参数由 ProcessStartInfo.ArgumentList 按参数逐项传递，不经 shell 拼接。
+WPF 创建当前 Windows 用户可访问的命名管道，启动 Rust CLI 并发送单次任务请求。CLI 也接受下面的命令行参数。两种入口共用分发与校验。进度由 stdout 返回，长任务可由 stdin 取消。SQLite 写入由 Rust 完成。
 
 ## 命令
 
@@ -17,11 +17,21 @@
 | set-cache --directory PATH --json；set-cache --default --json | 保存自定义缩略图目录，或恢复默认目录。自定义目录必须已存在 |
 | clear-thumbnails --json | 只清理当前缓存目录顶层文件名符合 64 位十六进制缓存键的 JPG 文件，并返回删除数与释放字节数 |
 | `suggest-plan --request FILE --json` | 根据句段、明确允许省略的低音量区间及人工保护返回口播候选，不写入剪辑计划 |
-| save-plan --plan FILE --json | 验证并保存任务草稿 |
+| `save-plan --plan FILE [--expected-revision N] --json` | 验证并保存任务草稿。期望修订不匹配时返回冲突。 |
 | list-jobs --json | 返回最近任务 |
-| load-plan --id JOB_ID --json | 返回可恢复的剪辑计划 |
+| `load-plan --id JOB_ID [--revision N] --json` | 返回当前或指定历史修订的剪辑计划 |
 | set-tools --ffmpeg PATH --ffprobe PATH --json | 由 Rust 将工具路径保存到 SQLite |
 | export --plan FILE --json [--ffmpeg PATH] [--ffprobe PATH] | 先按计划检查输出所需编码器，再生成 MP4/SRT、复核并登记产物；始终要求 H.264/libx264，仅当交付音轨非空时要求 AAC |
+| `analyze-audio --input FILE --stream-index N [--threshold-db -45] [--minimum-ms 500]` | 返回所选音轨的低音量区间。 |
+| `suggest-plan --scene-input VIDEO` / `suggest-plan --proofread FILE` | 保护显著画面变化或预览逐行术语替换，协议样例见[游戏与词表](游戏与词表.md)。 |
+| `queue --action add --plan FILE` / `add-source --input VIDEO --output MP4` | 两种 action 分别冻结计划或导入整段视频。路径须使用绝对路径。 |
+| `queue --action list` / `run` / `up/down/cancel/retry --id QUEUE_ID` | 管理持久队列和串行导出，返回任务记录或结果。每次调用都须传 `--action`。 |
+| `events-after --id JOB_ID [--sequence N]` | 读取序号 N 后的状态事件，一次最多 500 项。 |
+| `subtitle-bundle --plan FILE --directory NEW_DIR [--font-size 48]` | 使用计划独立输出简繁 SRT 和 ASS。字号 12–120，返回 included 与 omitted。 |
+| `delivery --id JOB_ID --directory NEW_DIR [--stems true] [--burn true] [--fade true] [--normalize true] [--bgm FILE] [--bgm-db -18]` | 对经哈希验证的成片导出分轨、烧录、剪点淡黑、混音或响度处理。 |
+| `cache --action status/prune/clear` / `set --mib N` / `backup --file FILE` / `restore --file FILE --destination NEW_DB` | 每次选择一个 action，管理 PCM 与转写预算、清理及数据库备份。具体命令见[缓存与恢复](缓存与恢复.md)。 |
+| `pipe --name smartcut-32位十六进制编号` | 连接由桌面建立的单请求命名管道。握手格式见下文。 |
+
 
 `audio-preview` 的成功响应包含 `preview.path`（由 CLI 在系统临时目录创建）、`streamIndex`、`startMs` 和实际 `durationMs`。WPF 播放完成或停止后删除该文件；调用方也可通过 stdin 写入 `cancel` 请求取消 FFmpeg。CLI 在解码前用 ffprobe 校验流索引及音轨类型，不接受目录外输出路径。
 
@@ -70,6 +80,8 @@ $asrPython = (Resolve-Path '.\.venv-asr\Scripts\python.exe').Path
 
 CLI 接受剪辑计划 schema 1、2 和 3。v2 增加 `outputAudioStreamIndices` 交付音轨选择字段。省略该字段或设置为 `null` 与旧版行为兼容，表示保留所有音轨；空数组表示不输出音频；非空数组按列出的 ffprobe 全局流索引和顺序输出。索引必须唯一且指向音频流，否则导出时会报错。桌面界面默认选中全部交付音轨。
 
+可选 `locked` 与 `keep` 同为秒区间数组。省略时为空，非空锁定段必须由保留段完整覆盖。
+
 v3 增加可空字段 `analysisAudioStreamIndex`。桌面默认将第一条音轨设为分析轨；用户可试听并另选一条，选择与交付音轨勾选独立保存。旧版计划缺少该字段时恢复为素材的第一条音轨；没有音轨时保持未选择。导出前 Rust 会检查已配置索引仍指向源素材中的音频流。桌面试听和转写均使用该字段选定的音轨，成片使用交付轨列表。
 
 ~~~json
@@ -109,3 +121,15 @@ CLI 协议升级规则：新增字段保持可选；改变字段意义或时间�
 ## 声音区间
 
 运行 `analyze-audio --input FILE --stream-index N [--threshold-db -45] [--minimum-ms 500] [--ffmpeg PATH] [--ffprobe PATH] --json`。参数 N 是全局音轨索引。返回 `analysis`，含 `streamIndex`、源时长 `durationMs`、`thresholdDb`、`minimumMs` 和 `intervals`；每个区间是左闭右开的源时间 `{startMs,endMs,kind}`，`kind` 为 `silence` 或 `activity`。可通过 stdin 发送一行 `cancel`。
+
+## 任务握手与独立 Premiere CLI
+
+服务名为 `smartcut-` 加 32 位十六进制随机请求编号。WPF 使用 CurrentUserOnly 创建管道后再启动 `smartcut-cli pipe --name NAME`。第一行 UTF-8 JSON 以换行结束，最大 256 KiB。`params` 是字符串键值对象，`method` 与命令名相同。
+
+~~~json
+{"schema":1,"requestId":"0123456789abcdef0123456789abcdef","method":"list-jobs","params":{}}
+~~~
+
+Rust 在同一管道返回带 schema、requestId 和应用 version 的一行 JSON，随后执行操作并在 stdout 发出最终结果。版本或编号不匹配即中止。可用 `scripts/verify-pipe.ps1` 检查实际握手。
+
+独立宿主工具 `smartcut-premiere prepare SNAPSHOT PLAN PROBE NEW_DIR [TRADITIONAL_SRT]` 生成映射与交付目录。`verify-original DIR` 校验原工程及备份，`import-legacy OLD_PLAN PROBE NEW_PLAN` 校验旧素材身份并迁移保留区间。宿主矩阵和用例见[Premiere 指南](Premiere.md)。
