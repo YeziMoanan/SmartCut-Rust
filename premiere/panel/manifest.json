@@ -1,0 +1,10 @@
+{
+  "manifestVersion": 5,
+  "id": "org.smartcut.premiere.review",
+  "name": "SmartCut 剪辑交付",
+  "version": "0.1.0",
+  "main": "index.html",
+  "host": { "app": "premierepro", "minVersion": "25.6.0" },
+  "entrypoints": [{ "type": "panel", "id": "smartcut", "label": { "default": "SmartCut 剪辑交付" }, "minimumSize": { "width": 285, "height": 260 } }],
+  "requiredPermissions": { "localFileSystem": "request" }
+}

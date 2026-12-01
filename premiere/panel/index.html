@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><style>
+body { padding: 16px; font-family: system-ui; }
+section { background: rgba(128,128,128,.14); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+button { width: 100%; margin: 4px 0; }
+p { white-space: pre-wrap; }
+</style></head>
+<body>
+<section><sp-heading size="S">当前序列</sp-heading><sp-body>读取素材、源入出点和轨道状态。</sp-body>
+<button id="snapshot">保存序列快照…</button></section>
+<section><sp-heading size="S">交付副本</sp-heading>
+<button id="review">检查交付文件夹…</button>
+<button id="apply" disabled>另存工程并导入剪辑序列</button></section>
+<p id="status" role="status">请打开已保存的本地工程，选中要使用的序列。</p>
+<script src="panel.js"></script></body></html>
