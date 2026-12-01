@@ -29,7 +29,8 @@ WPF 创建当前 Windows 用户可访问的命名管道，启动 Rust CLI 并发
 | `queue --action list` / `run` / `up/down/cancel/retry --id QUEUE_ID` | 管理持久队列和串行导出，返回任务记录或结果。每次调用都须传 `--action`。 |
 | `events-after --id JOB_ID [--sequence N]` | 读取序号 N 后的状态事件，一次最多 500 项。 |
 | `recover-outputs --id JOB_ID [--action check或discard]` | 默认核对暂存或已发布的成片和字幕，补发缺项并登记状态。选择 `discard` 可放弃待发布记录，保留已有交付文件。 |
-| `subtitle-bundle --plan FILE --directory NEW_DIR [--font-size 48]` | 使用计划独立输出简繁 SRT 和 ASS。字号 12–120，返回 included 与 omitted。 |
+| `subtitle-styles --style-file FILE` | 只读检查旧单样式或命名样式库。每项返回名称、实际映射值、采用默认值的字段及忽略原因。 |
+| `subtitle-bundle --plan FILE --directory NEW_DIR [--font-size 48 或 --style-file FILE --style-name NAME]` | 使用计划独立输出简繁 SRT 和 ASS。默认样式支持 12–120 号字。旧文件只含一个样式时可省略名称。导入时返回 style 并在新目录保存 style-report.json。 |
 | `delivery --id JOB_ID --directory NEW_DIR [--stems true] [--burn true] [--fade true] [--normalize true] [--bgm FILE] [--bgm-db -18]` | 对经哈希验证的成片导出分轨、烧录、剪点淡黑、混音或响度处理。 |
 | `cache --action status/prune/clear` / `set --mib N` / `backup --file FILE` / `restore --file FILE --destination NEW_DB` | 每次选择一个 action，管理 PCM 与转写预算、清理及数据库备份。具体命令见[缓存与恢复](缓存与恢复.md)。 |
 | `pipe --name smartcut-32位十六进制编号` | 连接由桌面建立的单请求命名管道。握手格式见下文。 |

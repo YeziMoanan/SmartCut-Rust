@@ -122,6 +122,7 @@ fn dispatch(command: &str, options: &BTreeMap<String, String>) -> Result<()> {
         "--help" | "-h" | "help" => print_help(),
         "premiere-prepare" => premiere::command(options)?,
         "subtitle-bundle" => captions::bundle(options)?,
+        "subtitle-styles" => captions::styles(options)?,
         "delivery" => delivery::command(options)?,
         "cache" => cache::command(options)?,
         "diagnostics" => media::diagnostics(options)?,
@@ -181,8 +182,9 @@ fn print_help() {
     );
     println!("         smartcut-cli set-cache [--directory PATH | --default] [--json]");
     println!(
-        "         smartcut-cli subtitle-bundle --plan FILE --directory NEW_DIR [--font-size 48]"
+        "         smartcut-cli subtitle-bundle --plan FILE --directory NEW_DIR [--font-size 48 | --style-file FILE [--style-name NAME]]"
     );
+    println!("         smartcut-cli subtitle-styles --style-file FILE");
     println!(
         "         smartcut-cli premiere-prepare --id JOB_ID --revision N --snapshot FILE --directory NEW_DIR"
     );

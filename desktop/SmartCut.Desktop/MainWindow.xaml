@@ -374,6 +374,9 @@
                             </StackPanel>
                             <WrapPanel Grid.Row="1" Margin="0,10,0,6">
                                 <Button Content="单独导出字幕…" Style="{StaticResource ActionButton}" Padding="9,6" Margin="0,0,6,0" Click="ExportCaptions_Click" />
+                                <Button Content="导入旧样式…" Style="{StaticResource ActionButton}" Padding="9,6" Margin="0,0,6,0" Click="ImportCaptionStyles_Click" />
+                                <ComboBox x:Name="CaptionStyleBox" MinWidth="116" MaxWidth="210" VerticalAlignment="Center" Margin="0,0,6,0"
+                                          ToolTip="单独导出字幕时使用的 ASS 样式" SelectionChanged="CaptionStyle_Changed" />
                                 <Button Content="成片与工程交付…" Style="{StaticResource ActionButton}" Padding="9,6" Margin="0,0,6,0" Click="Delivery_Click" />
                                 <Button x:Name="AddSubtitleButton" Content="＋ 添加字幕" Style="{StaticResource ActionButton}" Padding="9,6" Click="AddSubtitle_Click" />
                                 <Button x:Name="RemoveSubtitleButton" Content="移除" Style="{StaticResource ActionButton}" Padding="9,6" Margin="6,0,0,0" Click="RemoveSubtitle_Click" />

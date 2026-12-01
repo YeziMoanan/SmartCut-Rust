@@ -22,6 +22,8 @@ public partial class MainWindow
 
     private void InitializeQueue()
     {
+        CaptionStyleBox.Items.Add("默认字幕样式");
+        CaptionStyleBox.SelectedIndex = 0;
         QueueSheet.Freeze = FreezePlanAsync;
         QueueSheet.Invoke = async (arguments, progress) =>
         {
@@ -48,6 +50,37 @@ public partial class MainWindow
         finally { _draftSaveLock.Release(); }
     }
 
+    private string? _captionStyleFile;
+    private JsonElement[] _captionStyles = [];
+
+    private async void ImportCaptionStyles_Click(object sender, RoutedEventArgs e)
+    {
+        var picker = new Microsoft.Win32.OpenFileDialog { Title = "选择旧字幕样式或命名样式库", Filter = "JSON 样式文件 (*.json)|*.json" };
+        if (picker.ShowDialog(this) != true) return;
+        try
+        {
+            var result = await QueueSheet.Invoke(["subtitle-styles", "--style-file", picker.FileName], null);
+            var styles = result.GetProperty("styles").EnumerateArray().ToArray();
+            CaptionStyleBox.Items.Clear();
+            _captionStyles = styles;
+            _captionStyleFile = picker.FileName;
+            CaptionStyleBox.Items.Add("默认字幕样式");
+            foreach (var style in styles) CaptionStyleBox.Items.Add(style.GetProperty("name").GetString());
+            CaptionStyleBox.SelectedIndex = 1;
+        }
+        catch (Exception ex) { SetStatus(ex.Message); }
+    }
+
+    private void CaptionStyle_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        var index = CaptionStyleBox.SelectedIndex - 1;
+        if (index < 0 || index >= _captionStyles.Length) return;
+        var item = _captionStyles[index];
+        var mapped = string.Join("、", item.GetProperty("mapped").EnumerateObject().Select(field => field.Name));
+        var ignored = string.Join("、", item.GetProperty("ignored").EnumerateObject().Select(field => field.Name));
+        SetStatus($"已映射 {mapped}。忽略项：{(ignored.Length == 0 ? "无" : ignored)}。");
+    }
+
     private async void ExportCaptions_Click(object sender, RoutedEventArgs e)
     {
         try
@@ -57,7 +90,13 @@ public partial class MainWindow
             var dir = Path.Combine(pick.FolderName, $"SmartCut-字幕-{DateTime.Now:yyyyMMdd-HHmmss-fff}");
             var draft = await FreezePlanAsync();
             JsonElement reply;
-            try { reply = await QueueSheet.Invoke(["subtitle-bundle","--plan",draft,"--directory",dir],null); }
+            try
+            {
+                var arguments = new List<string> { "subtitle-bundle", "--plan", draft, "--directory", dir };
+                if (CaptionStyleBox.SelectedIndex > 0 && _captionStyleFile != null)
+                    arguments.AddRange(["--style-file", _captionStyleFile, "--style-name", (string)CaptionStyleBox.SelectedItem]);
+                reply = await QueueSheet.Invoke(arguments, null);
+            }
             finally { File.Delete(draft); }
             SetStatus($"已导出 {reply.GetProperty("included")} 条简繁 SRT 和 ASS，省略 {reply.GetProperty("omitted")} 条。路径：{dir}");
         }

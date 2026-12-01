@@ -1,6 +1,13 @@
 use crate::{option, parse_plan_file};
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, fs, path::Path};
+mod legacy;
+
+pub(crate) fn styles(options: &BTreeMap<String, String>) -> Result<()> {
+    let styles = legacy::read(Path::new(option(options, "style-file")?))?;
+    println!("{}", serde_json::json!({"ok": true, "styles": styles}));
+    Ok(())
+}
 
 #[cfg(windows)]
 pub(crate) fn convert(text: &str, traditional: bool) -> Result<String> {
@@ -81,6 +88,18 @@ pub(crate) fn bundle(options: &BTreeMap<String, String>) -> Result<()> {
     let (_, plan) = parse_plan_file(Path::new(option(options, "plan")?))?;
     let directory = Path::new(option(options, "directory")?);
     ensure!(!directory.exists(), "请选择尚不存在的字幕目录");
+    let style_path = options.get("style-file");
+    ensure!(
+        style_path.is_some() || !options.contains_key("style-name"),
+        "--style-name 需要 --style-file"
+    );
+    ensure!(
+        style_path.is_none() || !options.contains_key("font-size"),
+        "旧样式已含字号，请单独使用 --style-file 或 --font-size"
+    );
+    let imported = style_path
+        .map(|path| legacy::select(Path::new(path), options.get("style-name")))
+        .transpose()?;
     let font_size = options
         .get("font-size")
         .map(|v| v.parse::<u16>())
@@ -89,8 +108,16 @@ pub(crate) fn bundle(options: &BTreeMap<String, String>) -> Result<()> {
     ensure!((12..=120).contains(&font_size), "字幕字号范围为 12–120");
     let mut simplified = String::new();
     let mut traditional = String::new();
+    let default_row = format!(
+        "Style: Default,Microsoft YaHei UI,{font_size},&H00FFFFFF,&H00FFFFFF,&H00202020,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,60,60,50,1"
+    );
+    let (row, wrap) = imported
+        .as_ref()
+        .map_or((default_row.as_str(), "WrapStyle: 0"), |s| {
+            (s.row.as_str(), "WrapStyle: 2\nScaledBorderAndShadow: yes")
+        });
     let mut ass = format!(
-        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Microsoft YaHei UI,{font_size},&H00FFFFFF,&H00FFFFFF,&H00202020,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,60,60,50,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n{wrap}\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n{row}\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
     let mut count = 0;
     for cue in &plan.subtitles {
@@ -126,12 +153,15 @@ pub(crate) fn bundle(options: &BTreeMap<String, String>) -> Result<()> {
         ));
     }
     ensure!(count > 0, "保留区间内没有完整的字幕，请先校对字幕时间");
-    fs::create_dir(directory).context("无法创建新字幕目录")?;
-    let files = [
+    let mut files = vec![
         ("simplified.srt", simplified),
         ("traditional.srt", traditional),
         ("styled.ass", ass),
     ];
+    if let Some(style) = &imported {
+        files.push(("style-report.json", serde_json::to_string_pretty(style)?));
+    }
+    fs::create_dir(directory).context("无法创建新字幕目录")?;
     let mut created = Vec::new();
     for (name, data) in files {
         let path = directory.join(name);
@@ -152,7 +182,7 @@ pub(crate) fn bundle(options: &BTreeMap<String, String>) -> Result<()> {
     }
     println!(
         "{}",
-        serde_json::json!({"ok":true,"directory":directory,"included":count,"omitted":plan.subtitles.len()-count})
+        serde_json::json!({"ok":true,"directory":directory,"included":count,"omitted":plan.subtitles.len()-count,"style":imported})
     );
     Ok(())
 }
