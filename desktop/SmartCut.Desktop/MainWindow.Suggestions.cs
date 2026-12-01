@@ -28,7 +28,9 @@ public partial class MainWindow
     private async Task StopCandidateAsync()
     {
         _calculatingCandidate?.Cancel();
+        _preferenceSession?.Cancel();
         if (_candidateFinished is { } finished) await finished.Task;
+        if (_preferenceFinished is { } preference) await preference.Task;
     }
 
     private sealed record CandidateInputs(string? Source, AudioTrackDraft? Track,
@@ -42,6 +44,7 @@ public partial class MainWindow
     {
         _suggestionInitialized = true;
         InitializeTerms();
+        InitializePreferences();
         InitializeCutReview();
         CandidateCard.GameMode.Checked += (_, _) => CandidateOptionsChanged();
         CandidateCard.GameMode.Unchecked += (_, _) => CandidateOptionsChanged();
@@ -96,7 +99,7 @@ public partial class MainWindow
     private void ConfigureRanking()
     {
         var provider = RankProvider;
-        CandidateCard.RankingSettings.Visibility = provider == "rule" ? Visibility.Collapsed : Visibility.Visible;
+        CandidateCard.RankingSettings.Visibility = provider is "rule" or "preference" ? Visibility.Collapsed : Visibility.Visible;
         CandidateCard.LocalRankSettings.Visibility = provider == "local" ? Visibility.Visible : Visibility.Collapsed;
         CandidateCard.CloudRankSettings.Visibility = provider is "local" or "rule" ? Visibility.Collapsed : Visibility.Visible;
         CandidateCard.RankKey.Clear();
@@ -190,9 +193,10 @@ public partial class MainWindow
         }
         var editorIdle = _editorEnabled && !_isClosing && !_closePending && !_restoringPlan && !_isImporting
                       && _transcriptionCancellation is null && _soundCancellation is null && _activeExportTask is not { IsCompleted: false };
-        var idle = editorIdle && !_savingCandidate && _calculatingCandidate is null;
+        var idle = editorIdle && !_savingCandidate && _calculatingCandidate is null && _preferenceSession is null;
         UpdateCutReview(idle);
         UpdateTermsControls(idle);
+        UpdatePreferenceControls(idle);
         CandidateCard.GameMode.IsEnabled = idle;
         CandidateCard.RankingMode.IsEnabled = CandidateCard.RankingSettings.IsEnabled = idle;
         CandidateCard.CancelCandidateButton.Visibility = _calculatingCandidate is null ? Visibility.Collapsed : Visibility.Visible;
@@ -232,7 +236,12 @@ public partial class MainWindow
         RankingIdentity? rankIdentity = null;
         var python = CandidateCard.RankPython.Text.Trim();
         var key = "";
-        if (provider != "rule")
+        if (provider == "preference")
+        {
+            var sentences = speech.Select((row, id) => new RankSentence(id, row.Text)).ToArray();
+            ranking = new RankRequest(provider, "", "", "", false, sentences);
+        }
+        else if (provider != "rule")
         {
             var model = CandidateCard.RankModelId.Text.Trim();
             var directory = CandidateCard.RankModelDir.Text.Trim();

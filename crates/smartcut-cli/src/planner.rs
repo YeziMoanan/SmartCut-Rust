@@ -6,6 +6,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
+#[path = "preference.rs"]
+mod preference;
 #[path = "scenes.rs"]
 mod scenes;
 #[path = "terms.rs"]
@@ -61,6 +63,9 @@ fn rank(input: Ranking, count: usize, python: &str) -> Result<Ranked> {
             && input.segments.iter().enumerate().all(|(i, s)| s.id == i),
         "排序句段必须与转写逐条对应"
     );
+    if input.provider == "preference" {
+        return preference::rank(&input.segments);
+    }
     ensure!(
         input.provider == "local" || input.consent,
         "需要确认远端服务的地址和本次发送内容"
@@ -105,6 +110,9 @@ fn rank(input: Ranking, count: usize, python: &str) -> Result<Ranked> {
 }
 
 pub(crate) fn propose(options: &BTreeMap<String, String>) -> Result<()> {
+    if options.contains_key("preference") {
+        return preference::command(options);
+    }
     if let Some(path) = options.get("review") {
         let (_, plan) = crate::parse_plan_file(Path::new(path))?;
         let mut cursor = 0;

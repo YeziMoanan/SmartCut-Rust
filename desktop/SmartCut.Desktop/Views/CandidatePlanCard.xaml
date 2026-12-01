@@ -11,7 +11,26 @@
                 <ComboBoxItem Content="OpenAI 兼容接口" Tag="openai"/>
                 <ComboBoxItem Content="Claude Messages" Tag="claude"/>
                 <ComboBoxItem Content="Gemini generateContent" Tag="gemini"/>
+                <ComboBoxItem Content="我的剪辑偏好" Tag="preference"/>
             </ComboBox>
+            <Expander Header="训练我的剪辑偏好" x:Name="PreferencePanel" Margin="0,0,0,7">
+                <StackPanel Margin="0,4,0,0">
+                    <TextBlock Text="在转写表选中已复核的句子，标记你希望保留或移除的内容。" TextWrapping="Wrap"/>
+                    <CheckBox x:Name="PreferenceEvaluation" Content="这份素材留作独立评估" Margin="0,4"/>
+                    <WrapPanel>
+                        <Button x:Name="PreferenceKeep" Content="标为保留" Style="{StaticResource ActionButton}" Padding="6,3"/>
+                        <Button x:Name="PreferenceDrop" Content="标为移除" Style="{StaticResource ActionButton}" Padding="6,3"/>
+                        <Button x:Name="PreferenceForget" Content="撤回选中标注" ToolTip="清除这些标注，同时停用原模型" Style="{StaticResource ActionButton}" Padding="6,3"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="PreferenceStatus" Text="训练和评估各选不同素材，两组都需标注保留和移除句子。" TextWrapping="Wrap" Margin="0,5"/>
+                    <WrapPanel>
+                        <Button x:Name="PreferenceRefresh" Content="查看样本与评估" Style="{StaticResource ActionButton}" Padding="6,3"/>
+                        <Button x:Name="PreferenceTrain" Content="训练并评估" Style="{StaticResource ActionButton}" Padding="6,3"/>
+                        <Button x:Name="PreferenceAdopt" Content="采用这次模型" Style="{StaticResource ActionButton}" Padding="6,3"/>
+                        <Button x:Name="PreferenceDisable" Content="停用偏好" Style="{StaticResource ActionButton}" Padding="6,3"/>
+                    </WrapPanel>
+                </StackPanel>
+            </Expander>
             <StackPanel x:Name="RankingSettings" Visibility="Collapsed" Margin="0,0,0,6">
                 <StackPanel x:Name="LocalRankSettings">
                     <TextBlock Text="GGUF 模型目录"/>
