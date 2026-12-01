@@ -313,19 +313,54 @@ public partial class MainWindow : Window
             }
             var hasFfmpeg = FindToolAvailable(root, "ffmpeg");
             var hasFfprobe = FindToolAvailable(root, "ffprobe");
-            if (hasFfmpeg && hasFfprobe)
-            {
-                ToolStatusDot.Fill = new SolidColorBrush(Color.FromRgb(54, 166, 111));
-                ToolStatusText.Text = "媒体工具就绪";
-                ToolDetailText.Text = $"ffmpeg：{ResolveToolLabel(root, "ffmpeg")}\nffprobe：{ResolveToolLabel(root, "ffprobe")}";
-                ToolDetailText.Foreground = new SolidColorBrush(Color.FromRgb(75, 126, 95));
-            }
-            else
+            if (!hasFfmpeg || !hasFfprobe)
             {
                 ToolStatusDot.Fill = new SolidColorBrush(Color.FromRgb(217, 148, 49));
                 ToolStatusText.Text = hasFfmpeg || hasFfprobe ? "工具配置不完整" : "需要配置工具";
                 ToolDetailText.Text = "导入与手动编辑可继续。导出前请配置 ffmpeg.exe 和 ffprobe.exe，或打开 FFmpeg 官方下载页。";
                 ToolDetailText.Foreground = new SolidColorBrush(Color.FromRgb(138, 106, 52));
+            }
+            else
+            {
+                var encoders = FindPropertyByName(root, "outputEncoders");
+                var encodersChecked = encoders is { } encoderObjectForCheck ? FindBoolean(encoderObjectForCheck, "checked") : null;
+                var encoderCheckError = encoders is { } encoderObjectForError ? FindString(encoderObjectForError, "error") : null;
+                var hasLibx264 = encoders is { } encoderObject ? FindBoolean(encoderObject, "h264Libx264") : null;
+                var hasAac = encoders is { } encoderObjectForAac ? FindBoolean(encoderObjectForAac, "aac") : null;
+                var encodersReady = encoders is { } encoderObjectForReady ? FindBoolean(encoderObjectForReady, "ready") : null;
+                if (hasLibx264 == true && hasAac == true && encodersReady == true)
+                {
+                    ToolStatusDot.Fill = new SolidColorBrush(Color.FromRgb(54, 166, 111));
+                    ToolStatusText.Text = "导出就绪";
+                    ToolDetailText.Text = $"ffmpeg：{ResolveToolLabel(root, "ffmpeg")}\nffprobe：{ResolveToolLabel(root, "ffprobe")}\n编码器：H.264（libx264）、AAC";
+                    ToolDetailText.Foreground = new SolidColorBrush(Color.FromRgb(75, 126, 95));
+                }
+                else
+                {
+                    ToolStatusDot.Fill = new SolidColorBrush(Color.FromRgb(217, 148, 49));
+                    ToolStatusText.Text = encodersChecked == false ? "编码器检查失败" : "导出编码器未就绪";
+                    var missingEncoders = new List<string>();
+                    if (encodersChecked == true && hasLibx264 == false) missingEncoders.Add("H.264/libx264");
+                    if (encodersChecked == true && hasAac == false) missingEncoders.Add("AAC");
+
+                    if (encodersChecked == false)
+                    {
+                        ToolDetailText.Text = $"无法读取 FFmpeg 编码器清单：{encoderCheckError ?? "未知错误"}。当前无法确认导出是否就绪，请检查所选 FFmpeg 后刷新诊断。";
+                    }
+                    else if (missingEncoders.Count > 0)
+                    {
+                        ToolDetailText.Text = $"已检测到 ffmpeg 与 ffprobe，但缺少 {string.Join("、", missingEncoders)} 编码器。当前导出不可用；请安装包含所需编码器的 FFmpeg 构建后刷新诊断。";
+                    }
+                    else if (hasLibx264 is null || hasAac is null || encodersReady is null)
+                    {
+                        ToolDetailText.Text = "已检测到 ffmpeg 与 ffprobe，但 Rust CLI 未提供完整的 H.264/libx264、AAC 编码器诊断。暂不能确认导出就绪，请更新 smartcut-cli 后刷新诊断。";
+                    }
+                    else
+                    {
+                        ToolDetailText.Text = "已检测到 libx264 与 AAC，但 FFmpeg 编码器检查未就绪。当前导出不可用，请检查 FFmpeg 构建后刷新诊断。";
+                    }
+                    ToolDetailText.Foreground = new SolidColorBrush(Color.FromRgb(138, 106, 52));
+                }
             }
             SetStatus("媒体工具诊断完成");
         }

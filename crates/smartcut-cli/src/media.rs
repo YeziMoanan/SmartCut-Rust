@@ -64,6 +64,89 @@ fn version(path: &Path) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct OutputEncoderSupport {
+    h264_libx264: bool,
+    aac: bool,
+}
+
+impl OutputEncoderSupport {
+    fn ready(self) -> bool {
+        self.h264_libx264 && self.aac
+    }
+}
+
+fn parse_encoder_listing(listing: &str) -> Result<OutputEncoderSupport> {
+    if !listing.lines().any(|line| line.trim() == "Encoders:") {
+        bail!("FFmpeg 未返回有效的编码器清单；请确认所选可执行文件是有效的 FFmpeg 构建");
+    }
+    let mut support = OutputEncoderSupport::default();
+    for line in listing.lines() {
+        let mut columns = line.split_whitespace();
+        let Some(flags) = columns.next() else {
+            continue;
+        };
+        let Some(name) = columns.next() else {
+            continue;
+        };
+        let is_encoder_row = flags.len() == 6
+            && matches!(flags.as_bytes()[0], b'V' | b'A' | b'S')
+            && flags
+                .bytes()
+                .all(|flag| flag.is_ascii_uppercase() || flag == b'.');
+        if !is_encoder_row {
+            continue;
+        }
+        match name {
+            "libx264" => support.h264_libx264 = true,
+            "aac" => support.aac = true,
+            _ => {}
+        }
+    }
+    Ok(support)
+}
+
+fn output_encoder_support(path: &Path) -> Result<OutputEncoderSupport> {
+    let output = Command::new(path)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .with_context(|| format!("无法启动 FFmpeg 编码器检查: {}", path.display()))?;
+    if !output.status.success() {
+        bail!(
+            "无法读取 FFmpeg 编码器清单（退出码 {:?}）：{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let listing = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    parse_encoder_listing(&listing)
+}
+
+fn ensure_output_encoders(path: &Path, require_aac: bool) -> Result<()> {
+    validate_output_encoder_support(output_encoder_support(path)?, require_aac)
+}
+
+fn validate_output_encoder_support(support: OutputEncoderSupport, require_aac: bool) -> Result<()> {
+    let mut missing = Vec::new();
+    if !support.h264_libx264 {
+        missing.push("libx264（H.264 视频编码器）");
+    }
+    if require_aac && !support.aac {
+        missing.push("aac（AAC 音频编码器）");
+    }
+    if !missing.is_empty() {
+        bail!(
+            "当前 FFmpeg 缺少项目必需的输出编码器：{}。请安装包含上述编码器的 FFmpeg 构建版本。",
+            missing.join("、")
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
     let ffmpeg_configured = configured_tool(options, "ffmpeg", "ffmpeg_path");
     let ffprobe_configured = configured_tool(options, "ffprobe", "ffprobe_path");
@@ -71,6 +154,15 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
     let ffprobe = find_tool(ffprobe_configured.clone(), "ffprobe");
     let ffmpeg_version = ffmpeg.as_deref().and_then(version);
     let ffprobe_version = ffprobe.as_deref().and_then(version);
+    let output_encoder_check = ffmpeg.as_deref().map(output_encoder_support);
+    let (output_encoders, output_encoder_error) = match &output_encoder_check {
+        Some(Ok(support)) => (*support, None),
+        Some(Err(error)) => (OutputEncoderSupport::default(), Some(format!("{error:#}"))),
+        None => (
+            OutputEncoderSupport::default(),
+            Some("未找到可用的 ffmpeg，无法检查编码器".to_owned()),
+        ),
+    };
     println!(
         "{}",
         serde_json::json!({
@@ -79,6 +171,13 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
             "capabilities": {
                 "ffmpeg": { "available": ffmpeg.is_some(), "path": ffmpeg, "configuredPath": ffmpeg_configured, "version": ffmpeg_version },
                 "ffprobe": { "available": ffprobe.is_some(), "path": ffprobe, "configuredPath": ffprobe_configured, "version": ffprobe_version },
+                "outputEncoders": {
+                    "checked": output_encoder_error.is_none(),
+                    "error": output_encoder_error,
+                    "h264Libx264": output_encoders.h264_libx264,
+                    "aac": output_encoders.aac,
+                    "ready": output_encoders.ready()
+                },
                 "manualEditing": true,
                 "ai": false
             }
@@ -278,6 +377,8 @@ fn export_inner(
     let audio_ordinals =
         resolve_audio_ordinals(&source_media, plan.output_audio_stream_indices.as_deref())?;
     let audio_count = audio_ordinals.len();
+    check_cancelled(cancel)?;
+    ensure_output_encoders(&ffmpeg, audio_count > 0)?;
     let requested_duration = plan.time_base.ticks_to_seconds(plan.total_output_ticks());
     let temp_video = temp_path(&output_path)?;
     let temp_srt = temp_path(&srt_path)?;
@@ -959,5 +1060,63 @@ mod tests {
             ]
         });
         assert!(validate_audio_layout(&source, &wrong_layout, &[1, 0]).is_err());
+    }
+
+    #[test]
+    fn parses_required_encoder_names_from_ffmpeg_encoder_rows() {
+        let listing = "\
+            Encoders:\n\
+            V..... = Video\n\
+            A..... = Audio\n\
+            V....D libx264 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10\n\
+            A..... aac AAC (Advanced Audio Coding)\n";
+        let support = parse_encoder_listing(listing).unwrap();
+        assert!(support.h264_libx264);
+        assert!(support.aac);
+        assert!(support.ready());
+    }
+
+    #[test]
+    fn encoder_parser_requires_exact_encoder_names() {
+        let listing = "\
+            Encoders:\n\
+            V..... h264_nvenc NVIDIA NVENC H.264 encoder with libx264 support\n\
+            A..... aac AAC encoder\n";
+        let support = parse_encoder_listing(listing).unwrap();
+        assert!(!support.h264_libx264);
+        assert!(support.aac);
+        assert!(!support.ready());
+    }
+
+    #[test]
+    fn encoder_parser_rejects_non_ffmpeg_output() {
+        let error = parse_encoder_listing("Microsoft Windows [Version 10.0]\n").unwrap_err();
+        assert!(error.to_string().contains("有效的编码器清单"));
+    }
+
+    #[test]
+    fn export_preflight_reports_missing_required_encoder_names() {
+        let error = validate_output_encoder_support(
+            OutputEncoderSupport {
+                h264_libx264: false,
+                aac: true,
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("libx264"));
+        assert!(!error.to_string().contains("aac"));
+    }
+
+    #[test]
+    fn video_only_export_does_not_require_aac_encoder() {
+        validate_output_encoder_support(
+            OutputEncoderSupport {
+                h264_libx264: true,
+                aac: false,
+            },
+            false,
+        )
+        .unwrap();
     }
 }
