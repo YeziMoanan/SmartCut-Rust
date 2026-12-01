@@ -6,6 +6,7 @@ mod ipc;
 mod media;
 mod model;
 mod planner;
+mod premiere;
 mod queue;
 mod recover;
 mod sound;
@@ -119,6 +120,7 @@ fn run() -> Result<()> {
 fn dispatch(command: &str, options: &BTreeMap<String, String>) -> Result<()> {
     match command {
         "--help" | "-h" | "help" => print_help(),
+        "premiere-prepare" => premiere::command(options)?,
         "subtitle-bundle" => captions::bundle(options)?,
         "delivery" => delivery::command(options)?,
         "cache" => cache::command(options)?,
@@ -169,9 +171,9 @@ fn print_help() {
          smartcut-cli inspect-asr-model --model-dir PATH [--json]\n\
          smartcut-cli suggest-plan --request FILE [--json]\n\
          smartcut-cli transcribe --input FILE --stream-index N [--model-dir PATH] [--python PATH] [--language CODE|auto] [--cache-only] [--json]\n\
-         smartcut-cli save-plan --plan FILE [--json]\n\
+         smartcut-cli save-plan --plan FILE [--expected-revision N] [--json]\n\
          smartcut-cli list-jobs [--json]\n\
-         smartcut-cli load-plan --id JOB_ID [--json]\n\
+         smartcut-cli load-plan --id JOB_ID [--revision N] [--json]\n\
          smartcut-cli set-tools [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
          smartcut-cli export --plan FILE [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
          FFmpeg 与 ffprobe 由用户独立安装。本程序不会修改系统 PATH。",
@@ -181,6 +183,11 @@ fn print_help() {
     println!(
         "         smartcut-cli subtitle-bundle --plan FILE --directory NEW_DIR [--font-size 48]"
     );
+    println!("         smartcut-cli premiere-prepare --id JOB_ID --revision N --snapshot FILE --directory NEW_DIR");
+    println!("         smartcut-cli events-after --id JOB_ID [--sequence N]");
+    println!("         smartcut-cli recover-outputs --id JOB_ID [--action check|discard]");
+    println!("         smartcut-cli cache --action status|set|prune|clear|backup|restore");
+    println!("         smartcut-cli delivery --id JOB_ID --directory NEW_DIR [--stems true] [--burn true] [--bgm FILE] [--normalize true]");
     println!("         smartcut-cli clear-thumbnails [--json]");
     println!(
         "         smartcut-cli queue --action list|add|add-source|run|cancel|retry|up|down [--plan FILE] [--input VIDEO --output FILE] [--id ID]"
