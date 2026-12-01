@@ -1,5 +1,7 @@
 //! Shared, deterministic edit-plan and timeline types.
 
+mod caption_timeline;
+pub use caption_timeline::{CaptionTimeline, CaptionWord};
 pub mod suggestion;
 
 use serde::{Deserialize, Serialize};
@@ -79,6 +81,8 @@ pub struct SubtitleCue {
     /// Source-time end tick, exclusive.
     pub end: i64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<CaptionWord>,
 }
 
 impl SubtitleCue {
@@ -87,8 +91,17 @@ impl SubtitleCue {
             start,
             end,
             text: text.into(),
+            words: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContinuousAudio {
+    pub stream_index: u32,
+    /// Source timeline position at output time zero, in milliseconds.
+    pub source_start_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,6 +124,8 @@ pub struct EditPlan {
     /// Global ffprobe stream index used for content analysis.
     #[serde(default)]
     pub analysis_audio_stream_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuous_audio: Option<ContinuousAudio>,
     #[serde(default)]
     pub subtitles: Vec<SubtitleCue>,
     #[serde(default)]
@@ -122,7 +137,7 @@ pub struct EditPlan {
 impl EditPlan {
     /// Validate the source bounds and ordered, non-overlapping keep ranges.
     pub fn validate(&self) -> Result<(), PlanError> {
-        if !matches!(self.schema_version, 1..=3) {
+        if !matches!(self.schema_version, 1..=4) {
             return Err(PlanError::UnsupportedSchema(self.schema_version));
         }
         if self.job_id.trim().is_empty() {
@@ -185,6 +200,15 @@ impl EditPlan {
             }
         }
 
+        if let Some(clock) = self.continuous_audio
+            && (self.schema_version < 4
+                || clock.source_start_ms as f64
+                    >= self.time_base.ticks_to_seconds(self.source_duration_ticks) * 1000.0
+                || self.output_audio_stream_indices.is_some()
+                    && !selected_audio.contains(&clock.stream_index))
+        {
+            return Err(PlanError::InvalidContinuousAudio);
+        }
         let mut previous_start = -1;
         for (index, cue) in self.subtitles.iter().enumerate() {
             if cue.start < 0 || cue.end <= cue.start || cue.end > self.source_duration_ticks {
@@ -227,54 +251,12 @@ impl EditPlan {
         None
     }
 
-    /// Render cues that fit wholly inside a single retained interval.
-    /// Cues crossing a cut are omitted because duplicating partial text can
-    /// silently change meaning; callers should flag them for manual review.
     pub fn srt(&self) -> String {
-        let mut output = String::new();
-        let mut sequence = 1_usize;
-        for cue in &self.subtitles {
-            if self
-                .keep
-                .iter()
-                .any(|range| range.start <= cue.start && cue.end <= range.end)
-            {
-                let output_start = self.output_position(cue.start).unwrap_or(0);
-                let output_end = output_start + cue.end - cue.start;
-                output.push_str(&sequence.to_string());
-                output.push('\n');
-                output.push_str(&format_srt_timestamp(
-                    self.time_base.ticks_to_seconds(output_start),
-                ));
-                output.push_str(" --> ");
-                output.push_str(&format_srt_timestamp(
-                    self.time_base.ticks_to_seconds(output_end),
-                ));
-                output.push('\n');
-                output.push_str(cue.text.trim());
-                output.push_str("\n\n");
-                sequence += 1;
-            }
-        }
-        output
+        self.caption_timeline().srt(self.time_base)
     }
 
     pub fn subtitles_crossing_cuts(&self) -> Vec<usize> {
-        self.subtitles
-            .iter()
-            .enumerate()
-            .filter_map(|(index, cue)| {
-                let retained_overlap = self
-                    .keep
-                    .iter()
-                    .any(|range| range.start < cue.end && cue.start < range.end);
-                let fully_inside_one_range = self
-                    .keep
-                    .iter()
-                    .any(|range| range.start <= cue.start && cue.end <= range.end);
-                (retained_overlap && !fully_inside_one_range).then_some(index)
-            })
-            .collect()
+        self.caption_timeline().needs_review
     }
 }
 
@@ -309,6 +291,8 @@ pub enum PlanError {
     UncoveredLock(usize),
     #[error("audio stream index {0} is selected more than once")]
     DuplicateAudioStreamIndex(u32),
+    #[error("连续音轨需要第 4 版计划、已选中的交付音轨和素材时长以内的源起点")]
+    InvalidContinuousAudio,
     #[error("subtitle cue {0} has invalid bounds")]
     InvalidSubtitle(usize),
     #[error("subtitle cue {0} has empty text")]
@@ -333,6 +317,7 @@ mod tests {
             locked: vec![],
             output_audio_stream_indices: None,
             analysis_audio_stream_index: None,
+            continuous_audio: None,
             subtitles: vec![SubtitleCue::new(8_500, 9_500, "你好")],
             output_path: None,
             srt_path: None,
@@ -379,7 +364,9 @@ mod tests {
         plan.schema_version = 2;
         plan.validate().unwrap();
         plan.schema_version = 4;
-        assert_eq!(plan.validate(), Err(PlanError::UnsupportedSchema(4)));
+        plan.validate().unwrap();
+        plan.schema_version = 5;
+        assert_eq!(plan.validate(), Err(PlanError::UnsupportedSchema(5)));
     }
 
     #[test]

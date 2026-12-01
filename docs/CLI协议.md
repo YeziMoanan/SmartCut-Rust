@@ -21,6 +21,10 @@ WPF 创建当前 Windows 用户可访问的命名管道，启动 Rust CLI 并发
 | `save-plan --plan FILE [--expected-revision N] --json` | 验证并保存任务草稿。期望修订不匹配时返回冲突。 |
 | list-jobs --json | 返回最近任务 |
 | `load-plan --id JOB_ID [--revision N] --json` | 返回当前或指定历史修订的剪辑计划 |
+| `plan-history --id JOB_ID [--before N]` | 按修订号倒序返回最多 50 个 `revisions`。把上一页最后一个修订号用作下一页的 `--before`，游标本身不重复返回。 |
+| `restore-revision --id JOB_ID --revision N --expected-revision HEAD` | 把指定修订的内容保存为当前草稿，返回 `restoredFrom` 和 `revision`。当两版内容相同会复用当前修订。期望版本过期会返回冲突。 |
+| `legacy-migrate --action inspect或import --kind index或settings --file FILE` | 扫描旧版字段、预览映射再导入。写入时须携带预览的 `--sha256`。[迁移示例](旧版索引与设置.md) |
+| `suggest-plan --preference identify或label或train或adopt或disable或forget或status` | 本机标注、独立评估与采用的字段及示例见[剪辑偏好](剪辑偏好.md)。 |
 | set-tools --ffmpeg PATH --ffprobe PATH --json | 由 Rust 将工具路径保存到 SQLite |
 | export --plan FILE --json [--ffmpeg PATH] [--ffprobe PATH] | 先按计划检查输出所需编码器，再生成 MP4/SRT、复核并登记产物；始终要求 H.264/libx264，仅当交付音轨非空时要求 AAC |
 | `analyze-audio --input FILE --stream-index N [--threshold-db -45] [--minimum-ms 500]` | 返回所选音轨的低音量区间。 |
@@ -82,6 +86,8 @@ $asrPython = (Resolve-Path '.\.venv-asr\Scripts\python.exe').Path
 ## 剪辑计划 schema 1 至 4
 
 CLI 接受剪辑计划 schema 1 至 4。v2 增加 `outputAudioStreamIndices` 交付音轨选择字段。省略该字段或设置为 `null` 与旧版行为兼容，表示保留所有音轨。空数组表示不输出音频。非空数组按列出的 ffprobe 全局流索引和顺序输出。索引必须唯一且指向音频流，否则导出时会报错。桌面界面默认选中全部交付音轨。
+
+字幕可带源毫秒级的 `words` 数组，每项包含 `startMs`、`endMs`、`text`。普通 SRT、独立简繁 SRT/ASS 和 Premiere 双 SRT 共用同一时间轴。跨删除区的字幕只保留完整且可与原文对应的词，切断词、词证据失配时该句列为待复核。独立字幕包的 `remapped` 表示按词重新映射的源字幕数，`reviewCueIndices` 给出从 1 开始的待复核源字幕序号。
 
 v4 可指定 `"continuousAudio": {"streamIndex": 2, "sourceStartMs": 1000}`。此轨从源时间 1 秒连续播放到成片末尾，其他轨按保留段剪切。起点必须位于素材内，所选流必须包含在交付音轨中。流的延迟和尾部空缺以静音补齐。省略字段时沿用同步硬切。后续分轨和混音直接使用已发布的 MP4，交付报告记录该成片的冻结修订和连续轨时钟。
 

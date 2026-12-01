@@ -114,7 +114,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_calculatingCandidate is not null)
+        if (_calculatingCandidate is not null || _preferenceSession is not null)
         {
             e.Cancel = true;
             _closePending = true;
@@ -643,6 +643,7 @@ public partial class MainWindow : Window
         }
 
         AudioTracksEmptyText.Visibility = AudioTracks.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        SetContinuousChoices();
         UpdateAudioTrackSelectionSummary();
     }
 
@@ -1081,6 +1082,8 @@ public partial class MainWindow : Window
             }
 
             var root = document.RootElement;
+            if (!_restoredLegacyPreferences && FindPropertyByName(root, "legacyEditPreferences") is { } prefs)
+                ApplyLegacyPreferences(prefs);
             var storage = FindPropertyByName(root, "storage");
             if (storage is null)
                 StorageDetailText.Text = "当前 Rust CLI 未提供存储与缓存诊断。";
@@ -1519,6 +1522,7 @@ public partial class MainWindow : Window
             SubtitleGrid,
             ChooseOutputButton,
             RefreshJobsButton,
+            HistoryButton,
             JobsList,
             AudioTracksList,
             SelectAllAudioTracksButton,
@@ -1568,7 +1572,12 @@ public partial class MainWindow : Window
 
     private async void JobsList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        if (JobsList.SelectedItem is not JobItem job || _restoringPlan || _isClosing || _closePending) return;
+        if (JobsList.SelectedItem is JobItem job) await RestoreJobAsync(job);
+    }
+
+    private async Task<bool> RestoreJobAsync(JobItem job)
+    {
+        if (_restoringPlan || _isClosing || _closePending || _isImporting || _activeExportTask is { IsCompleted: false }) return false;
         _restoringPlan = true;
         SetExportEditingEnabled(false);
         ExportButton.IsEnabled = false;
@@ -1582,7 +1591,7 @@ public partial class MainWindow : Window
             if (result.ExitCode != 0 || document is null || !ReadOk(document.RootElement))
             {
                 ShowCliFailure("无法恢复任务", result, document);
-                return;
+                return false;
             }
 
             var planElement = FindObject(document.RootElement, "plan") ?? document.RootElement;
@@ -1590,19 +1599,19 @@ public partial class MainWindow : Window
             if (plan is null || string.IsNullOrWhiteSpace(plan.SourcePath))
             {
                 ShowError("任务数据不完整", "已保存的任务没有有效素材路径。");
-                return;
+                return false;
             }
             if (!File.Exists(plan.SourcePath))
             {
                 ShowError("素材已不可用", $"任务引用的素材文件不存在，无法恢复剪辑计划：\n{plan.SourcePath}");
-                return;
+                return false;
             }
 
             var changedSource = !string.Equals(_sourcePath, plan.SourcePath, StringComparison.OrdinalIgnoreCase);
             if (changedSource)
             {
                 var imported = await ImportMediaAsync(plan.SourcePath, forRestore: true);
-                if (!imported) return;
+                if (!imported) return false;
             }
             await StopTranscriptionAsync();
             _jobId = plan.JobId ?? job.Id;
@@ -1633,20 +1642,23 @@ public partial class MainWindow : Window
             }
             UpdateAudioTrackSelectionSummary();
             Keeps.Clear();
+            SetContinuousChoices(plan.ContinuousAudio);
             foreach (var segment in plan.Keep.OrderBy(segment => segment.StartSeconds))
                 Keeps.Add(new KeepSegment { Number = Keeps.Count + 1, StartSeconds = segment.StartSeconds, EndSeconds = segment.EndSeconds });
             Subtitles.ReplaceAll(plan.Subtitles.OrderBy(item => item.StartSeconds).ThenBy(item => item.EndSeconds)
-                .Select(item => new SubtitleDraft { StartSeconds = item.StartSeconds, EndSeconds = item.EndSeconds, Text = item.Text }).ToArray());
+                .Select(item => new SubtitleDraft { StartSeconds = item.StartSeconds, EndSeconds = item.EndSeconds, Text = item.Text, Words = item.Words }).ToArray());
             if (!string.IsNullOrWhiteSpace(plan.OutputPath)) OutputPathBox.Text = plan.OutputPath;
             RefreshKeepSummary();
             SetStatus(missingAnalysisTrack
                 ? $"已恢复 {job.Title} 的剪辑计划；原分析轨已不存在，已改用 A1"
                 : $"已恢复 {job.Title} 的剪辑计划");
             await StartTranscriptionAsync(cacheOnly: true);
+            return true;
         }
         catch (Exception ex)
         {
             ShowError("恢复任务失败", ex.Message);
+            return false;
         }
         finally
         {
@@ -1771,7 +1783,7 @@ public partial class MainWindow : Window
         _jobId = id;
         var path = Path.Combine(directory, $"plan-{_sessionFile}.json");
         var plan = new PlanDto(
-            SchemaVersion: 3,
+            SchemaVersion: ContinuousTrackBox.SelectedItem is ContinuousOption { Stream: not null } ? 4 : 3,
             JobId: id,
             SourcePath: _sourcePath,
             DurationSeconds: _durationSeconds,
@@ -1783,11 +1795,12 @@ public partial class MainWindow : Window
                 .Where(subtitle => !string.IsNullOrWhiteSpace(subtitle.Text))
                 .OrderBy(subtitle => subtitle.StartSeconds)
                 .ThenBy(subtitle => subtitle.EndSeconds)
-                .Select(subtitle => new SubtitleDto(subtitle.StartSeconds, subtitle.EndSeconds, subtitle.Text)).ToArray(),
+                .Select(subtitle => new SubtitleDto(subtitle.StartSeconds, subtitle.EndSeconds, subtitle.Text, subtitle.Words ?? [])).ToArray(),
             OutputAudioStreamIndices: AudioTracks.Where(track => track.IsSelected)
                 .Select(track => track.StreamIndex).ToArray(),
             AnalysisAudioStreamIndex: AudioTracks.FirstOrDefault(track => track.IsAnalysisSelected)?.StreamIndex,
-            Locked: _manualLocks);
+            Locked: _manualLocks,
+            ContinuousAudio: ReadContinuousClock());
 
         var tempPath = path + ".tmp";
         await File.WriteAllTextAsync(tempPath, JsonSerializer.Serialize(plan, JsonOptions));
@@ -1798,6 +1811,8 @@ public partial class MainWindow : Window
     private bool TryValidatePlan(out string message)
     {
         CommitGridEdits();
+        try { _ = ReadContinuousClock(); }
+        catch (InvalidDataException ex) { message = ex.Message; return false; }
         SortSubtitles();
         if (string.IsNullOrWhiteSpace(_sourcePath) || !File.Exists(_sourcePath))
         {
@@ -2363,9 +2378,10 @@ public partial class MainWindow : Window
         IReadOnlyList<uint>? OutputAudioStreamIndices,
         uint? AnalysisAudioStreamIndex = null,
         IReadOnlyList<KeepDto>? Locked = null,
-        ulong Revision = 0);
+        ulong Revision = 0,
+        ContinuousClock? ContinuousAudio = null);
     private sealed record KeepDto(double StartSeconds, double EndSeconds);
-    private sealed record SubtitleDto(double StartSeconds, double EndSeconds, string Text);
+    private sealed record SubtitleDto(double StartSeconds, double EndSeconds, string Text, TimedWord[]? Words = null);
     private sealed record ExportWarning(
         string Code,
         int? CueIndex,

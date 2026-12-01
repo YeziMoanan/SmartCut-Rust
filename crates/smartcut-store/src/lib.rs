@@ -4,6 +4,7 @@ mod backup;
 mod delivered_plan;
 pub mod publication;
 pub mod queue;
+mod settings_cas;
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -124,6 +125,8 @@ pub struct TranscriptRecord {
     /// The value supplied to `upsert_transcript` is ignored and replaced by the store.
     pub updated_at: i64,
 }
+
+mod history;
 
 pub struct Store {
     connection: Connection,
@@ -951,6 +954,7 @@ mod tests {
             keep: vec![TimeRange::new(0, 5_000)],
             output_audio_stream_indices: None,
             analysis_audio_stream_index: None,
+            continuous_audio: None,
             subtitles: vec![SubtitleCue::new(100, 900, "测试")],
             output_path: Some("output.mp4".into()),
             srt_path: Some("output.srt".into()),

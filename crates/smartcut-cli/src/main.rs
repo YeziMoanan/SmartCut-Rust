@@ -4,6 +4,7 @@ mod captions;
 mod delivery;
 mod ipc;
 mod media;
+mod migration;
 mod model;
 mod planner;
 mod premiere;
@@ -21,7 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(crate) const SCHEMA_VERSION: u32 = 3;
+pub(crate) const SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +40,8 @@ pub(crate) struct PlanFile {
     pub(crate) output_audio_stream_indices: Option<Vec<u32>>,
     #[serde(default)]
     pub(crate) analysis_audio_stream_index: Option<u32>,
+    #[serde(default)]
+    pub(crate) continuous_audio: Option<smartcut_core::ContinuousAudio>,
     pub(crate) subtitles: Vec<SecondsCue>,
 }
 
@@ -55,6 +58,8 @@ pub(crate) struct SecondsCue {
     pub(crate) start_seconds: f64,
     pub(crate) end_seconds: f64,
     pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) words: Vec<smartcut_core::CaptionWord>,
 }
 
 #[derive(Serialize)]
@@ -71,6 +76,8 @@ struct CliPlan {
     locked: Vec<SecondsRangeOut>,
     output_audio_stream_indices: Option<Vec<u32>>,
     analysis_audio_stream_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continuous_audio: Option<smartcut_core::ContinuousAudio>,
     subtitles: Vec<SecondsCueOut>,
 }
 
@@ -87,6 +94,8 @@ struct SecondsCueOut {
     start_seconds: f64,
     end_seconds: f64,
     text: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    words: Vec<smartcut_core::CaptionWord>,
 }
 
 fn main() {
@@ -120,6 +129,7 @@ fn run() -> Result<()> {
 fn dispatch(command: &str, options: &BTreeMap<String, String>) -> Result<()> {
     match command {
         "--help" | "-h" | "help" => print_help(),
+        "legacy-migrate" => migration::command(options)?,
         "premiere-prepare" => premiere::command(options)?,
         "subtitle-bundle" => captions::bundle(options)?,
         "subtitle-styles" => captions::styles(options)?,
@@ -140,6 +150,27 @@ fn dispatch(command: &str, options: &BTreeMap<String, String>) -> Result<()> {
         "list-jobs" => list_jobs()?,
         "queue" => queue::command(options)?,
         "load-plan" => load_plan(options)?,
+        "plan-history" => {
+            let db = store()?;
+            let id = option(options, "id")?;
+            let before = options.get("before").map(|v| v.parse()).transpose()?;
+            let revisions = db.revision_ids(id, before)?;
+            println!("{}", serde_json::json!({"ok":true,"revisions":revisions}));
+        }
+        "restore-revision" => {
+            let mut db = store()?;
+            let id = option(options, "id")?;
+            let source_revision = option(options, "revision")?.parse()?;
+            let expected = option(options, "expected-revision")?.parse()?;
+            let source = db
+                .plan_revision(id, source_revision)?
+                .context("找不到指定的历史修订")?;
+            let saved = db.save_revision(&source, Some(expected))?;
+            println!(
+                "{}",
+                serde_json::json!({"ok":true,"restoredFrom":source_revision,"revision":saved.revision})
+            );
+        }
         "recover-outputs" => recover::command(options)?,
         "events-after" => {
             let seq = options
@@ -174,6 +205,8 @@ fn print_help() {
          smartcut-cli transcribe --input FILE --stream-index N [--model-dir PATH] [--python PATH] [--language CODE|auto] [--cache-only] [--json]\n\
          smartcut-cli save-plan --plan FILE [--expected-revision N] [--json]\n\
          smartcut-cli list-jobs [--json]\n\
+         smartcut-cli plan-history --id JOB_ID [--before N] [--json]\n\
+         smartcut-cli restore-revision --id JOB_ID --revision N --expected-revision N [--json]\n\
          smartcut-cli load-plan --id JOB_ID [--revision N] [--json]\n\
          smartcut-cli set-tools [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
          smartcut-cli export --plan FILE [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
@@ -193,6 +226,9 @@ fn print_help() {
     println!("         smartcut-cli cache --action status|set|prune|clear|backup|restore");
     println!(
         "         smartcut-cli delivery --id JOB_ID --directory NEW_DIR [--stems true] [--burn true] [--bgm FILE] [--normalize true]"
+    );
+    println!(
+        "         smartcut-cli legacy-migrate --action inspect|import|preferences [--kind index|settings --file JSON --source MEDIA --sha256 DIGEST]"
     );
     println!("         smartcut-cli clear-thumbnails [--json]");
     println!(
@@ -295,7 +331,7 @@ pub(crate) fn parse_plan_file(path: &Path) -> Result<(PlanFile, EditPlan)> {
 }
 
 fn ensure_supported_schema(schema_version: u32) -> Result<()> {
-    if !matches!(schema_version, 1 | 2 | SCHEMA_VERSION) {
+    if !(1..=SCHEMA_VERSION).contains(&schema_version) {
         bail!("不支持剪辑计划版本 {schema_version}");
     }
     Ok(())
@@ -320,6 +356,7 @@ fn to_core_plan(request: &PlanFile) -> Result<EditPlan> {
                 start: seconds_to_ticks(cue.start_seconds)?,
                 end: seconds_to_ticks(cue.end_seconds)?,
                 text: cue.text.clone(),
+                words: cue.words.clone(),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -346,6 +383,7 @@ fn to_core_plan(request: &PlanFile) -> Result<EditPlan> {
             .collect::<Result<_>>()?,
         output_audio_stream_indices: request.output_audio_stream_indices.clone(),
         analysis_audio_stream_index: request.analysis_audio_stream_index,
+        continuous_audio: request.continuous_audio,
         subtitles,
         output_path: request
             .output_path
@@ -400,6 +438,7 @@ fn from_core_plan(plan: &EditPlan, output: Option<PathBuf>, srt: Option<PathBuf>
             .collect(),
         output_audio_stream_indices: plan.output_audio_stream_indices.clone(),
         analysis_audio_stream_index: plan.analysis_audio_stream_index,
+        continuous_audio: plan.continuous_audio,
         subtitles: plan
             .subtitles
             .iter()
@@ -407,6 +446,7 @@ fn from_core_plan(plan: &EditPlan, output: Option<PathBuf>, srt: Option<PathBuf>
                 start_seconds: plan.time_base.ticks_to_seconds(cue.start),
                 end_seconds: plan.time_base.ticks_to_seconds(cue.end),
                 text: cue.text.clone(),
+                words: cue.words.clone(),
             })
             .collect(),
     }
@@ -533,8 +573,9 @@ mod tests {
         ensure_supported_schema(1).unwrap();
         ensure_supported_schema(SCHEMA_VERSION).unwrap();
         ensure_supported_schema(2).unwrap();
-        assert!(ensure_supported_schema(4).is_err());
-        assert_eq!(SCHEMA_VERSION, 3);
+        ensure_supported_schema(3).unwrap();
+        assert!(ensure_supported_schema(5).is_err());
+        assert_eq!(SCHEMA_VERSION, 4);
     }
 
     #[test]

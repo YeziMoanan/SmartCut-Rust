@@ -15,6 +15,7 @@ var captions = CaptionBreaker.Split(row, []).ToArray();
 Require(captions.Length >= 2 && captions.All(c => c.Text.Length <= 20), "long Chinese sentence should break near 15 characters");
 Require(string.Concat(captions.Select(c=>c.Text)) == row.Text, "raw text changed");
 foreach (var noun in new[] {"G123", "她们", "3.14元"}) Require(captions.Any(c=>c.Text.Contains(noun)), $"split {noun}");
+Require(captions.All(c => c.Words is {Length: > 0} && string.Concat(c.Words.Select(w => w.Text)).Trim() == c.Text.Trim()), "caption word evidence lost");
 Require(captions[0].StartSeconds == row.StartSeconds && captions[^1].EndSeconds == row.EndSeconds, "segment edges changed");
 foreach (var c in captions.Skip(1)) Require(words.Any(w=>w.StartMs / 1000.0 == c.StartSeconds), "invented start time");
 foreach (var c in captions.SkipLast(1)) Require(words.Any(w=>w.EndMs / 1000.0 == c.EndSeconds), "invented end time");

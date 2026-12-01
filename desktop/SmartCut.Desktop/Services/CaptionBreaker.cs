@@ -3,7 +3,7 @@ using SmartCut.Desktop.Models;
 
 namespace SmartCut.Desktop.Services;
 
-internal readonly record struct CaptionSpan(double StartSeconds, double EndSeconds, string Text);
+internal readonly record struct CaptionSpan(double StartSeconds, double EndSeconds, string Text, TimedWord[]? Words = null);
 
 internal static class CaptionBreaker
 {
@@ -12,7 +12,7 @@ internal static class CaptionBreaker
 
     internal static IEnumerable<CaptionSpan> Split(TranscriptSegmentDraft row, long[] sortedEdges)
     {
-        var whole = new CaptionSpan(row.StartSeconds, row.EndSeconds, row.Text);
+        var whole = new CaptionSpan(row.StartSeconds, row.EndSeconds, row.Text, row.Words);
         var words = row.Words;
         if (words is not { Length: > 1 }) return [whole];
         var original = string.Concat(words.Select(w => w.Text));
@@ -58,7 +58,7 @@ internal static class CaptionBreaker
             var text = row.Text[offsets[first]..offsets[last]];
             var a = first == 0 ? row.StartSeconds : words[first].StartMs / 1000d;
             var b = last == words.Length ? row.EndSeconds : words[last - 1].EndMs / 1000d;
-            result.Add(new CaptionSpan(a, b, text));
+            result.Add(new CaptionSpan(a, b, text, words[first..last]));
             first = last;
         }
         return result;

@@ -71,6 +71,42 @@ def main():
         prepare(later, next_folder)
         assert not (next_folder/"simplified.srt").exists() and not (next_folder/"traditional.srt").exists()
         assert json.loads((next_folder/"handoff.json").read_bytes())["omittedSubtitles"] == 2
+        # A subsequent edit removes the middle word of a previously reviewed cue.
+        draft["keep"] = [dict(startSeconds=0, endSeconds=1), dict(startSeconds=2, endSeconds=3)]
+        draft["outputPath"] = str(root/"字幕验证.mp4")
+        draft["srtPath"] = str(root/"原字形.srt")
+        draft["subtitles"] = [dict(startSeconds=0, endSeconds=3, text="开头删掉结尾", words=[
+            dict(startMs=250,endMs=750,text="开头"), dict(startMs=1200,endMs=1500,text="删掉"),
+            dict(startMs=2250,endMs=2750,text="结尾")])]
+        words_revision = save()
+        words_dir = root/"带词证据"
+        prepare(words_revision, words_dir)
+        details = json.loads((words_dir/"handoff.json").read_bytes())
+        assert (details["omittedSubtitles"], details["remappedSubtitles"], details["outputCues"]) == (0,1,2)
+        expected = ["1","00:00:00,250 --> 00:00:00,750","开头","","2","00:00:01,250 --> 00:00:01,750","结尾"]
+        def lines(path):
+            return path.read_text(encoding="utf-8-sig").strip().splitlines()
+        assert lines(words_dir/"simplified.srt") == expected
+        bundle = root/"独立字幕"
+        report = call("subtitle-bundle","--plan",plan_file,"--directory",bundle)
+        assert report["remapped"] == 1 and report["omitted"] == 0 and report["included"] == 2
+        for name in ["simplified.srt", "traditional.srt"]:
+            assert lines(words_dir/name) == lines(bundle/name)
+        assert lines(bundle/"simplified.srt") == expected
+        call("export","--plan",plan_file)
+        assert lines(Path(draft["srtPath"])) == expected
+        # Invalid timings or edited text must never restore a deleted word.
+        for n, change in enumerate(("within-word", "corrected")):
+            if change == "within-word":
+                draft["keep"][0]["endSeconds"] = .5
+            else:
+                draft["keep"][0]["endSeconds"] = 1
+                draft["subtitles"][0]["text"] = "已复核的新原文"
+            check_revision = save()
+            manual = root/("待复核" + str(n))
+            prepare(check_revision, manual)
+            details = json.loads((manual/"handoff.json").read_bytes())
+            assert details["omittedSubtitles"] == 1 and details["outputCues"] == 0
         snapshot["issues"] = ["源序列存在变速"]
         snap_file.write_text(json.dumps(snapshot), encoding="utf-8")
         refused = root / "不支持"

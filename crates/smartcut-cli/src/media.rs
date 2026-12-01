@@ -194,6 +194,7 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
     let (asr_config, asr_config_error) = match asr_database {
         Ok(database) => (
             serde_json::json!({
+                "legacyEditPreferences": crate::migration::preferences_from_store(&database)?,
                 "modelDirectory": database.get_setting("asr_model_directory")?.filter(|value| !value.is_empty()),
                 "pythonPath": database.get_setting("asr_python_path")?.filter(|value| !value.is_empty())
             }),
@@ -206,6 +207,7 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
         serde_json::json!({
             "ok": true,
             "appVersion": env!("CARGO_PKG_VERSION"),
+            "legacyEditPreferences": asr_config["legacyEditPreferences"],
             "capabilities": {
                 "ffmpeg": { "available": ffmpeg.is_some(), "path": ffmpeg, "configuredPath": ffmpeg_configured, "version": ffmpeg_version },
                 "ffprobe": { "available": ffprobe.is_some(), "path": ffprobe, "configuredPath": ffprobe_configured, "version": ffprobe_version },
@@ -1108,7 +1110,8 @@ fn export_inner(
     let _graph_cleanup = TemporaryFiles::new(vec![graph_path.clone()]);
     ensure_parent(&output_path)?;
     ensure_parent(&srt_path)?;
-    let subtitle_data = plan.srt();
+    let timeline = plan.caption_timeline();
+    let subtitle_data = timeline.srt(plan.time_base);
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1119,7 +1122,19 @@ fn export_inner(
         "{}",
         serde_json::json!({"event":"progress","stage":"prepare","percent":0,"message":"正在准备导出"})
     );
-    let filter = build_filter(&plan, &audio_ordinals)?;
+    let continuous_track = plan
+        .continuous_audio
+        .map(|clock| -> Result<_> {
+            let source_ordinal =
+                resolve_audio_ordinals(&source_media, Some(&[clock.stream_index]))?[0];
+            let track = audio_ordinals
+                .iter()
+                .position(|ordinal| *ordinal == source_ordinal)
+                .context("连续背景轨未包含在交付音轨中")?;
+            Ok((track, clock.source_start_ms))
+        })
+        .transpose()?;
+    let filter = build_filter(&plan, &audio_ordinals, continuous_track)?;
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1241,24 +1256,13 @@ fn export_inner(
             "导出时长复核失败：计划 {expected_duration:.3} 秒，实际 {output_duration:.3} 秒（容差 {output_tolerance:.3} 秒）"
         );
     }
-    let crossing_cues = plan.subtitles_crossing_cuts();
-    let included_cues = plan
-        .subtitles
-        .iter()
-        .filter(|cue| {
-            plan.keep
-                .iter()
-                .any(|range| range.start <= cue.start && cue.end <= range.end)
-        })
-        .count();
-    let omitted_cues = plan.subtitles.len().saturating_sub(included_cues);
     let mut warnings = Vec::new();
-    for index in &crossing_cues {
+    for index in &timeline.needs_review {
         let cue = &plan.subtitles[*index];
-        warnings.push(serde_json::json!({"code":"subtitle_crosses_cut","cueIndex":index + 1,"startSeconds":plan.time_base.ticks_to_seconds(cue.start),"endSeconds":plan.time_base.ticks_to_seconds(cue.end),"message":"字幕跨越删除点，已从 SRT 省略，请人工拆分或调整时间。"}));
+        warnings.push(serde_json::json!({"code":"subtitle_crosses_cut","cueIndex":index + 1,"startSeconds":plan.time_base.ticks_to_seconds(cue.start),"endSeconds":plan.time_base.ticks_to_seconds(cue.end),"message":"剪点经过词内，或原句与词时间无法对应。这条字幕已省略，请复听并调整。"}));
     }
-    if omitted_cues > crossing_cues.len() {
-        warnings.push(serde_json::json!({"code":"subtitle_outside_kept_ranges","count":omitted_cues - crossing_cues.len(),"message":"部分字幕完全位于删除区间，已从 SRT 省略。"}));
+    if !timeline.outside.is_empty() {
+        warnings.push(serde_json::json!({"code":"subtitle_outside_kept_ranges","count":timeline.outside.len(),"message":"部分字幕的文字完全位于删除区间，已从 SRT 省略。"}));
     }
     check_cancelled(cancel)?;
     println!(
@@ -1554,7 +1558,11 @@ fn temp_path(destination: &Path) -> Result<PathBuf> {
     )))
 }
 
-fn build_filter(plan: &EditPlan, audio_ordinals: &[usize]) -> Result<String> {
+fn build_filter(
+    plan: &EditPlan,
+    audio_ordinals: &[usize],
+    continuous: Option<(usize, u64)>,
+) -> Result<String> {
     let count = plan.keep.len();
     if count == 0 {
         bail!("剪辑计划至少需要一个保留区间");
@@ -1563,7 +1571,18 @@ fn build_filter(plan: &EditPlan, audio_ordinals: &[usize]) -> Result<String> {
     let mut graph = Vec::new();
     // Put each audio track on the common source clock before trimming. Removing its
     // own STARTPTS first would move a deliberately delayed microphone to time zero.
+    let mut cut_tracks = Vec::new();
     for (track, source_ordinal) in audio_ordinals.iter().enumerate() {
+        if let Some((continuous_track, start_ms)) = continuous
+            && track == continuous_track
+        {
+            // first_pts fills a delayed source stream before taking a window from the common clock.
+            // The finite trim after apad also covers a clock extending beyond the source.
+            graph.push(format!("[0:a:{source_ordinal}]aresample=async=1:first_pts=0,apad,atrim=start={:.3}:duration={},asetpts=PTS-STARTPTS[aout{track}]",
+                start_ms as f64 / 1000.0, seconds(plan.total_output_ticks())));
+            continue;
+        }
+        cut_tracks.push(track);
         graph.push(format!(
             "[0:a:{source_ordinal}]aresample=async=1:first_pts=0,apad=whole_dur={}[aligned{track}]",
             seconds(plan.source_duration_ticks)
@@ -1576,7 +1595,7 @@ fn build_filter(plan: &EditPlan, audio_ordinals: &[usize]) -> Result<String> {
             seconds(range.start),
             seconds(range.end)
         ));
-        for track in 0..audio_ordinals.len() {
+        for &track in &cut_tracks {
             graph.push(format!(
                 "[aligned{track}]atrim=start={}:end={},asetpts=PTS-STARTPTS[aout{track}]",
                 seconds(range.start),
@@ -1590,7 +1609,7 @@ fn build_filter(plan: &EditPlan, audio_ordinals: &[usize]) -> Result<String> {
         graph: &mut graph,
     };
     branches.split("0:v:0", "vsrc", false, 0, count);
-    for track in 0..audio_ordinals.len() {
+    for &track in &cut_tracks {
         branches.split(
             &format!("aligned{track}"),
             &format!("asrc{track}_"),
@@ -1606,15 +1625,16 @@ fn build_filter(plan: &EditPlan, audio_ordinals: &[usize]) -> Result<String> {
             "[vsrc{index}]trim=start={start}:end={end},setpts=PTS-STARTPTS[v{index}]"
         ));
         concat_inputs.push_str(&format!("[v{index}]"));
-        for track in 0..audio_ordinals.len() {
+        for &track in &cut_tracks {
             graph.push(format!("[asrc{track}_{index}]atrim=start={start}:end={end},asetpts=PTS-STARTPTS[a{track}_{index}]"));
             concat_inputs.push_str(&format!("[a{track}_{index}]"));
         }
     }
     graph.push(format!(
         "{concat_inputs}concat=n={count}:v=1:a={}[vout]{}",
-        audio_ordinals.len(),
-        (0..audio_ordinals.len())
+        cut_tracks.len(),
+        cut_tracks
+            .iter()
             .map(|i| format!("[aout{i}]"))
             .collect::<String>()
     ));
@@ -1818,6 +1838,7 @@ mod tests {
             locked: vec![],
             output_audio_stream_indices: Some(vec![]),
             analysis_audio_stream_index: None,
+            continuous_audio: None,
             subtitles: Vec::new(),
             output_path: None,
             srt_path: None,
@@ -1854,7 +1875,7 @@ mod tests {
 
     #[test]
     fn builds_video_only_filter_when_selection_is_empty() {
-        let filter = build_filter(&plan(), &[]).unwrap();
+        let filter = build_filter(&plan(), &[], None).unwrap();
         assert!(filter.contains("concat=n=2:v=1:a=0[vout]"));
         assert!(!filter.contains("[0:a:"));
         assert!(!filter.contains("[aout"));
@@ -1862,7 +1883,7 @@ mod tests {
 
     #[test]
     fn builds_audio_filters_and_concat_outputs_in_selected_order() {
-        let filter = build_filter(&plan(), &[1, 0]).unwrap();
+        let filter = build_filter(&plan(), &[1, 0], None).unwrap();
         assert!(
             filter.contains(
                 "[0:a:1]aresample=async=1:first_pts=0,apad=whole_dur=10.000000[aligned0]"

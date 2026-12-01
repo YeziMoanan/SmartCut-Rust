@@ -120,19 +120,10 @@ pub(crate) fn bundle(options: &BTreeMap<String, String>) -> Result<()> {
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n{wrap}\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n{row}\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
     let mut count = 0;
-    for cue in &plan.subtitles {
-        let i = plan.keep.partition_point(|r| r.end <= cue.start);
-        if !plan
-            .keep
-            .get(i)
-            .is_some_and(|r| r.start <= cue.start && cue.end <= r.end)
-        {
-            continue;
-        }
-        let start = plan
-            .output_position(cue.start)
-            .context("无法映射字幕起点")?;
-        let end = start + cue.end - cue.start;
+    let timeline = plan.caption_timeline();
+    for (_, cue) in &timeline.rows {
+        let start = cue.start;
+        let end = cue.end;
         let seconds = |ts| plan.time_base.ticks_to_seconds(ts);
         let interval = format!(
             "{} --> {}",
@@ -182,7 +173,7 @@ pub(crate) fn bundle(options: &BTreeMap<String, String>) -> Result<()> {
     }
     println!(
         "{}",
-        serde_json::json!({"ok":true,"directory":directory,"included":count,"omitted":plan.subtitles.len()-count,"style":imported})
+        serde_json::json!({"ok":true,"directory":directory,"included":count,"omitted":timeline.outside.len()+timeline.needs_review.len(),"remapped":timeline.remapped.len(),"reviewCueIndices":timeline.needs_review.iter().map(|index|index+1).collect::<Vec<_>>(),"style":imported})
     );
     Ok(())
 }

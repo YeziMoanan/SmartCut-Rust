@@ -21,6 +21,8 @@ public sealed class SubtitleDraft : INotifyPropertyChanged
         set { if (Math.Abs(_endSeconds - value) < 0.000001) return; _endSeconds = value; OnPropertyChanged(); }
     }
 
+    public TimedWord[]? Words { get; init; }
+
     public string Text
     {
         get => _text;

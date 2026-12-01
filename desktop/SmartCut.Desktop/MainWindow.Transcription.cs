@@ -254,7 +254,7 @@ public partial class MainWindow
             .Where(s => !existing.Contains((s.StartSeconds, s.EndSeconds, s.Text)))
             .SelectMany(s => CaptionBreaker.Split(s, edges))
             .Where(s => existing.Add((s.StartSeconds, s.EndSeconds, s.Text)))
-            .Select(s => new SubtitleDraft { StartSeconds = s.StartSeconds, EndSeconds = s.EndSeconds, Text = s.Text }).ToArray();
+            .Select(s => new SubtitleDraft { StartSeconds = s.StartSeconds, EndSeconds = s.EndSeconds, Text = s.Text, Words = s.Words }).ToArray();
         if (additions.Length > 0)
         {
             Subtitles.ReplaceAll(Subtitles.Concat(additions).OrderBy(s => s.StartSeconds).ThenBy(s => s.EndSeconds).ToArray());

@@ -39,6 +39,8 @@ struct Plan {
     #[serde(default)]
     subtitles: Vec<Cue>,
     output_audio_stream_indices: Option<Vec<u32>>,
+    #[serde(default)]
+    continuous_audio: Option<smartcut_core::ContinuousAudio>,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +54,8 @@ struct Cue {
     #[serde(flatten)]
     range: Range,
     text: String,
+    #[serde(default)]
+    words: Vec<smartcut_core::CaptionWord>,
 }
 
 fn millis(seconds: f64) -> Result<i64> {
@@ -61,6 +65,10 @@ fn millis(seconds: f64) -> Result<i64> {
 }
 
 fn edit_plan(plan: &Plan) -> Result<EditPlan> {
+    ensure!(
+        plan.continuous_audio.is_none(),
+        "Premiere 可编辑硬切尚不支持独立背景轨时钟，请使用成片和分轨 WAV 交付"
+    );
     let keep = plan
         .keep
         .iter()
@@ -75,11 +83,12 @@ fn edit_plan(plan: &Plan) -> Result<EditPlan> {
         .subtitles
         .iter()
         .map(|c| {
-            Ok(SubtitleCue::new(
-                millis(c.range.start_seconds)?,
-                millis(c.range.end_seconds)?,
-                c.text.clone(),
-            ))
+            Ok(SubtitleCue {
+                start: millis(c.range.start_seconds)?,
+                end: millis(c.range.end_seconds)?,
+                text: c.text.clone(),
+                words: c.words.clone(),
+            })
         })
         .collect::<Result<_>>()?;
     let locked = plan
@@ -103,6 +112,7 @@ fn edit_plan(plan: &Plan) -> Result<EditPlan> {
         locked,
         output_audio_stream_indices: plan.output_audio_stream_indices.clone(),
         analysis_audio_stream_index: None,
+        continuous_audio: None,
         subtitles,
         output_path: None,
         srt_path: None,
@@ -461,7 +471,8 @@ pub fn prepare_reviewed(
         "交付音频未出现在序列快照中"
     );
     let (xml, rows, frames) = make_xml(&plan, &window, rate, &media)?;
-    let source_srt = plan.srt();
+    let timeline = plan.caption_timeline();
+    let source_srt = timeline.srt(plan.time_base);
     let simplified = simplified_translation.unwrap_or(&source_srt);
     for srt in [simplified_translation, traditional].into_iter().flatten() {
         ensure!(
@@ -486,18 +497,14 @@ pub fn prepare_reviewed(
     if let Some(srt) = traditional {
         write_new(&dir.join("traditional.srt"), srt.as_bytes())?;
     }
-    let emitted_cues = if simplified.is_empty() {
-        0
-    } else {
-        cue_times(simplified)?.len()
-    };
+
     let manifest = json!({
         "schema":1, "snapshot":snapshot_value, "originalSha256":original_hash,
         "planTextSha256":format!("{:x}", Sha256::digest(plan_text.as_bytes())),
         "planRevision":raw_plan.get("plan").unwrap_or(&raw_plan).get("revision"),
         "segments":rows, "outputFrames":frames, "ticksPerFrame":rate.tpf.to_string(),
         "audio":media.channels.is_some(), "simplified":!simplified.is_empty(),
-        "traditional":traditional.is_some(), "omittedSubtitles":plan.subtitles.len()-emitted_cues
+        "traditional":traditional.is_some(), "omittedSubtitles":timeline.outside.len()+timeline.needs_review.len(), "remappedSubtitles":timeline.remapped.len(), "outputCues":timeline.rows.len()
     });
     write_new(
         &dir.join("handoff.json"),

@@ -80,6 +80,8 @@
                                 Margin="0,5,0,0" Padding="12,11" Click="RefreshJobs_Click" />
                         <Button Content="☷   导出队列" Style="{StaticResource ActionButton}" HorizontalContentAlignment="Left"
                                 Margin="0,5,0,0" Padding="12,11" Click="OpenQueue_Click" />
+                        <Button Content="旧版数据导入…" Style="{StaticResource ActionButton}" HorizontalContentAlignment="Left"
+                                Margin="0,5,0,0" Padding="12,11" Click="LegacyMigration_Click" />
                         <Button x:Name="SidebarToolsButton" Content="⚙   媒体工具" Style="{StaticResource ActionButton}" HorizontalContentAlignment="Left"
                                 Margin="0,5,0,0" Padding="12,11" Click="FocusTools_Click" />
                         <Border Height="1" Background="#ECEEF2" Margin="5,18,5,15" />
@@ -288,6 +290,7 @@
                             <TextBlock Text="背景轨从源起点连续播放至成片末尾，超出录音的部分补静音。" TextWrapping="Wrap" FontSize="9" Foreground="#858B98" Margin="0,4,0,0"/>
                             <TextBlock Text="本地语音识别" Style="{StaticResource SectionLabel}" Margin="0,12,0,5" />
                             <TextBlock Text="选择本地语音模型和已安装 faster-whisper 的 Python。" TextWrapping="Wrap" FontSize="9" Foreground="#858B98" />
+                            <TextBlock x:Name="LegacyModelHint" Visibility="Collapsed" TextWrapping="Wrap" FontSize="10" Foreground="{StaticResource Muted}" Margin="0,4,0,0" />
                             <Grid Margin="0,7,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <TextBox x:Name="AsrModelPathBox" TextChanged="AsrConfig_TextChanged" AutomationProperties.Name="本地语音模型目录" Style="{StaticResource Field}" ToolTip="选择 faster-whisper 本地模型目录" />
                                 <Button x:Name="ChooseAsrModelButton" Grid.Column="1" Content="模型…" Style="{StaticResource ActionButton}" Padding="8,7" Margin="5,0,0,0" Click="ChooseAsrModel_Click" />
@@ -431,6 +434,7 @@
                                 </DataTemplate></ListBox.ItemTemplate>
                             </ListBox>
                             <WrapPanel>
+                                <Button x:Name="HistoryButton" Content="修订历史…" Click="History_Click" Style="{StaticResource ActionButton}" Margin="0,0,6,0"/>
                                 <Button Content="核对中断的导出" Tag="check" Click="RecoverOutputs_Click" Style="{StaticResource ActionButton}" />
                                 <Button Content="放弃补登" Tag="discard" Click="RecoverOutputs_Click" Style="{StaticResource ActionButton}" Margin="6,0,0,0" />
                             </WrapPanel>

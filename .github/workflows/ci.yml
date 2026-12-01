@@ -50,6 +50,12 @@ jobs:
         run: python scripts/verify-queue.py --cli target/debug/smartcut-cli.exe
       - name: Check the frozen continuous source-audio clock
         run: python scripts/verify-continuous-audio.py --cli target/debug/smartcut-cli.exe
+      - name: Verify picture, sound and subtitle clocks across overlapping shots
+        run: python scripts/verify-overlap.py --cli target/debug/smartcut-cli.exe
+      - name: Check local preference training and manual adoption
+        run: python scripts/verify-preference.py --cli target/debug/smartcut-cli.exe
+      - name: Import the legacy index and user settings
+        run: python scripts/verify-legacy.py --cli target/debug/smartcut-cli.exe
       - name: Check legacy subtitle styles and timed subtitle bundles
         run: python scripts/verify-caption-styles.py --cli target/debug/smartcut-cli.exe
       - name: Reconcile interrupted publications and concurrent revisions

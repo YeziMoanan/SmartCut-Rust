@@ -98,7 +98,9 @@ public partial class MainWindow
                 reply = await QueueSheet.Invoke(arguments, null);
             }
             finally { File.Delete(draft); }
-            SetStatus($"已导出 {reply.GetProperty("included")} 条简繁 SRT 和 ASS，省略 {reply.GetProperty("omitted")} 条。路径：{dir}");
+            var review = reply.GetProperty("reviewCueIndices").EnumerateArray().Select(index => index.GetInt32()).ToArray();
+            var reviewText = review.Length == 0 ? "" : $" 请复核字幕表第 {string.Join("、", review.Take(10))}{(review.Length > 10 ? " 等" : "")} 条。";
+            SetStatus($"已导出 {reply.GetProperty("included")} 条简繁 SRT 和 ASS，省略 {reply.GetProperty("omitted")} 条。{reviewText} 路径：{dir}");
         }
         catch (Exception ex) { SetStatus(ex.Message); }
     }

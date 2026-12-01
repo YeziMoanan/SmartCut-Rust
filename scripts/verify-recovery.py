@@ -28,6 +28,22 @@ def main():
             results = list(pool.map(lambda _: call("list-jobs"), range(6)))
             assert all(result["jobs"] == [] for result in results)
 
+        hist = root / "history.json"
+        for rev in range(1, 53):
+            hist.write_text(json.dumps(dict(schemaVersion=3,jobId="history",sourcePath="sample.mp4",durationSeconds=60,
+                keep=[dict(startSeconds=0,endSeconds=rev)],subtitles=[])), encoding="utf-8")
+            call("save-plan","--plan",hist,"--expected-revision",str(rev-1))
+        page = call("plan-history","--id","history")["revisions"]
+        assert page == list(range(52,2,-1))
+        assert call("plan-history","--id","history","--before",str(page[-1]))["revisions"] == [2,1]
+        stale = call("restore-revision","--id","history","--revision","2","--expected-revision","51",success=False)
+        assert stale["error"]["code"] == "revision_conflict"
+        restored = call("restore-revision","--id","history","--revision","2","--expected-revision","52")
+        assert restored["revision"] == 53
+        for rev, seconds in [(2,2),(52,52),(53,2)]:
+            old = call("load-plan","--id","history","--revision",str(rev))["plan"]
+            assert old["keep"][0]["endSeconds"] == seconds
+
         for case, existing in [("before",0), ("between",1), ("after",2), ("collision",0), ("same",0)]:
             directory = root / case
             directory.mkdir()
