@@ -1,4 +1,5 @@
 use crate::{media, option, store};
+mod overlap;
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use smartcut_store::ArtifactRecord;
@@ -76,6 +77,14 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
     let burn = selected(options, "burn")?;
     let normalize = selected(options, "normalize")?;
     let fade = selected(options, "fade")?;
+    let overlap = options
+        .get("overlap-ms")
+        .map(|s| s.parse::<u32>())
+        .transpose()?;
+    ensure!(
+        !(fade && overlap.is_some()),
+        "请选择淡黑或镜头叠化中的一种转场"
+    );
     let bgm = options
         .get("bgm")
         .map(fs::canonicalize)
@@ -91,7 +100,7 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
         "配乐音量范围为 −60 至 0 dB"
     );
     ensure!(
-        stems || burn || normalize || fade || bgm.is_some(),
+        stems || burn || normalize || fade || bgm.is_some() || overlap.is_some(),
         "请至少选择一个交付选项"
     );
     ensure!(!output.exists(), "目标目录已存在，请选择新的目录");
@@ -111,7 +120,8 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
     let mut transition_filters = Vec::new();
     let mut seam_times = Vec::new();
     if fade {
-        let plan = frozen.as_ref()
+        let plan = frozen
+            .as_ref()
             .context("这个成片没有冻结的切点记录。请重新导出 MP4 后设置转场。")?;
         let mut clock = 0.0;
         for pair in plan.keep.windows(2) {
@@ -156,6 +166,30 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
         ensure!(status.success(), "FFmpeg 未能生成交付文件：{detail}");
         Ok(())
     };
+    let mut overlap_report = None;
+    let (source, duration) = if let Some(ms) = overlap {
+        let plan = frozen
+            .as_ref()
+            .context("此成片缺少冻结修订，请重新导出后使用镜头叠化")?;
+        let (report, seconds) = overlap::render(
+            overlap::Input {
+                ffmpeg: &ffmpeg,
+                ffprobe: &ffprobe,
+                video: &source,
+                work: &work.0,
+                metadata: &input,
+                plan,
+                cancel: &cancel,
+            },
+            ms,
+            burn,
+        )?;
+        overlap_report = Some(report);
+        files.push("delivery.srt".into());
+        (work.0.join("overlap.mp4"), seconds)
+    } else {
+        (source, duration)
+    };
     let new_command = || {
         let mut c = Command::new(&ffmpeg);
         c.current_dir(&work.0)
@@ -180,12 +214,12 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
             files.push(name);
         }
     }
-    if mix || burn || fade {
+    if mix || (burn && overlap.is_none()) || fade {
         let mut c = new_command();
         if let Some(path) = &bgm {
             c.args(["-stream_loop", "-1", "-i"]).arg(path);
         }
-        if burn {
+        if burn && overlap.is_none() {
             let srt = records
                 .get(index + 1)
                 .filter(|r| r.kind == "subtitle")
@@ -272,14 +306,22 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
             "交付版时长或音轨数量不符"
         );
         files.push(filename.to_string());
-        if burn {
+        if burn && overlap.is_none() {
             fs::remove_file(work.0.join("captions.srt"))?;
         }
         if !transition_filters.is_empty() {
             fs::remove_file(work.0.join("delivery.ffgraph"))?;
         }
     }
-    let manifest = json!({"schemaVersion":1,"jobId":job,"sourceSha256":records[index].sha256,"planRevision":frozen.as_ref().map(|p|p.revision),"continuousAudio":frozen.as_ref().and_then(|p|p.continuous_audio),"durationSeconds":duration,"sourceAudioTracks":tracks,"bgm":bgm.is_some(),"bgmDb":gain,"normalized":normalize,"burnedSubtitles":burn,"fadeSeamsSeconds":seam_times,"files":files});
+    if overlap.is_some() {
+        if mix {
+            fs::remove_file(&source)?;
+        } else {
+            fs::rename(&source, work.0.join("delivery.mp4"))?;
+            files.push("delivery.mp4".into());
+        }
+    }
+    let manifest = json!({"schemaVersion":1,"jobId":job,"sourceSha256":records[index].sha256,"planRevision":frozen.as_ref().map(|p|p.revision),"continuousAudio":frozen.as_ref().and_then(|p|p.continuous_audio),"durationSeconds":duration,"sourceAudioTracks":tracks,"bgm":bgm.is_some(),"bgmDb":gain,"normalized":normalize,"burnedSubtitles":burn,"fadeSeamsSeconds":seam_times,"overlap":overlap_report,"files":files});
     fs::write(
         work.0.join("delivery.json"),
         serde_json::to_vec_pretty(&manifest)?,

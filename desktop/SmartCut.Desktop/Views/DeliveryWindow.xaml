@@ -13,7 +13,13 @@
       <TextBlock Text="上次导出的 MP4" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,10"/>
       <CheckBox x:Name="Stems" Content="逐轨导出 WAV" IsChecked="True" Margin="0,0,0,12"/>
       <CheckBox x:Name="Burn" Content="把本次交付的字幕烧录到画面" Margin="0,0,0,12"/>
-      <CheckBox x:Name="Fade" Content="在剪切点加入淡黑转场" Margin="0,0,0,12"/>
+      <TextBlock Text="剪切点转场" Margin="0,0,0,4"/>
+      <ComboBox x:Name="Transition" SelectedIndex="0" Margin="0,0,0,12" AutomationProperties.Name="剪切点转场">
+        <ComboBoxItem Content="硬切"/>
+        <ComboBoxItem Content="淡黑转场（保持时长）"/>
+        <ComboBoxItem Content="镜头叠化（最多 0.2 秒，缩短成片）"/>
+        <ComboBoxItem Content="镜头叠化（最多 0.4 秒，缩短成片）"/>
+      </ComboBox>
       <CheckBox x:Name="Normalize" Content="将音轨混为一轨并调整响度（目标 −16 LUFS）" Margin="0,0,0,14"/>
       <DockPanel><Button DockPanel.Dock="Right" Content="清除" Click="ClearMusic_Click" Margin="6,0,0,0"/>
         <StackPanel Orientation="Horizontal"><Button Content="选择配乐文件…" Click="Music_Click"/>

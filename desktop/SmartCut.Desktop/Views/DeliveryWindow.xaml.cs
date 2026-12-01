@@ -100,7 +100,7 @@ public partial class DeliveryWindow : Window
 
     private async void Generate_Click(object sender, RoutedEventArgs e)
     {
-        if (Stems.IsChecked != true && Burn.IsChecked != true && Fade.IsChecked != true && Normalize.IsChecked != true && _music == null)
+        if (Stems.IsChecked != true && Burn.IsChecked != true && Transition.SelectedIndex == 0 && Normalize.IsChecked != true && _music == null)
         {
             Status.Text = "请选择一种输出或添加配乐。";
             return;
@@ -111,9 +111,10 @@ public partial class DeliveryWindow : Window
         var args = new List<string> { "delivery", "--id", _job, "--directory", dir,
             "--stems", Stems.IsChecked == true ? "true" : "false",
             "--burn", Burn.IsChecked == true ? "true" : "false",
-            "--fade", Fade.IsChecked == true ? "true" : "false",
+            "--fade", Transition.SelectedIndex == 1 ? "true" : "false",
             "--normalize", Normalize.IsChecked == true ? "true" : "false" };
         if (_music != null) args.AddRange(["--bgm", _music, "--bgm-db", Gain.Value.ToString("0", CultureInfo.InvariantCulture)]);
+        if (Transition.SelectedIndex >= 2) args.AddRange(["--overlap-ms", Transition.SelectedIndex == 2 ? "200" : "400"]);
         await RunExportAsync(args.ToArray(), "正在校验已交付文件并生成新版本…", $"已生成交付包：{dir}");
     }
 
