@@ -49,12 +49,16 @@ fn find_tool(path: Option<PathBuf>, stem: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn require_tool(options: &BTreeMap<String, String>, key: &str, setting: &str) -> Result<PathBuf> {
+pub(crate) fn require_tool(
+    options: &BTreeMap<String, String>,
+    key: &str,
+    setting: &str,
+) -> Result<PathBuf> {
     find_tool(configured_tool(options, key, setting), key)
         .with_context(|| format!("找不到 {key}。请在设置中选择 FFmpeg 工具目录，或访问 https://ffmpeg.org/download.html 下载"))
 }
 
-fn version(path: &Path) -> Option<String> {
+pub(crate) fn version(path: &Path) -> Option<String> {
     let output = Command::new(path).arg("-version").output().ok()?;
     let line = String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -186,6 +190,17 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
             )),
         ),
     };
+    let asr_database = store();
+    let (asr_config, asr_config_error) = match asr_database {
+        Ok(database) => (
+            serde_json::json!({
+                "modelDirectory": database.get_setting("asr_model_directory")?.filter(|value| !value.is_empty()),
+                "pythonPath": database.get_setting("asr_python_path")?.filter(|value| !value.is_empty())
+            }),
+            None,
+        ),
+        Err(error) => (serde_json::json!({}), Some(format!("{error:#}"))),
+    };
     println!(
         "{}",
         serde_json::json!({
@@ -202,7 +217,17 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
                     "ready": output_encoders.ready()
                 },
                 "manualEditing": true,
-                "ai": false
+                "ai": {
+                    "transcription": true,
+                    "engine": "faster-whisper",
+                    "device": "cpu",
+                    "computeType": "int8",
+                    "pythonWorker": true,
+                    "modelDirectory": asr_config["modelDirectory"],
+                    "pythonPath": asr_config["pythonPath"],
+                    "automaticModelDownload": false,
+                    "error": asr_config_error
+                }
             },
             "storage": {
                 "stateDirectory": state_directory,
@@ -211,12 +236,40 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
                 "cacheBytes": cache_bytes,
                 "cacheImplemented": true,
                 "implementedKinds": ["thumbnail"],
+                "transcriptCacheDirectory": display_path(&crate::ai::cache_root()?),
+                "transcriptCacheBytes": directory_bytes(&crate::ai::cache_root()?).unwrap_or(0),
+                "implementedEvidenceKinds": ["transcript"],
                 "cacheError": cache_error,
                 "error": storage_error
             }
         })
     );
     Ok(())
+}
+
+fn directory_bytes(directory: &Path) -> Result<u64> {
+    if !directory.exists() {
+        return Ok(0);
+    }
+    let mut total = 0_u64;
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in fs::read_dir(&current)
+            .with_context(|| format!("无法读取缓存目录 {}", current.display()))?
+        {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                total = total.saturating_add(entry.metadata()?.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 fn default_cache_directory() -> Result<PathBuf> {
@@ -1518,18 +1571,18 @@ fn read_progress(stdout: impl Read, duration: f64, cancel: &Receiver<()>) -> Res
         {
             break;
         }
-        if let Some(value) = line.trim().strip_prefix("out_time_us=") {
-            if let Ok(microseconds) = value.parse::<f64>() {
-                let percent = (microseconds / 1_000_000.0 / duration * 90.0)
-                    .clamp(0.0, 90.0)
-                    .round() as u8;
-                if percent > reported {
-                    reported = percent;
-                    println!(
-                        "{}",
-                        serde_json::json!({"event":"progress","stage":"render","percent":percent,"message":"正在导出视频"})
-                    );
-                }
+        if let Some(value) = line.trim().strip_prefix("out_time_us=")
+            && let Ok(microseconds) = value.parse::<f64>()
+        {
+            let percent = (microseconds / 1_000_000.0 / duration * 90.0)
+                .clamp(0.0, 90.0)
+                .round() as u8;
+            if percent > reported {
+                reported = percent;
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"progress","stage":"render","percent":percent,"message":"正在导出视频"})
+                );
             }
         }
         if line.trim() == "progress=end" {
@@ -1565,10 +1618,10 @@ fn read_stderr_tail(stderr: impl Read) -> String {
 
 fn cleanup(paths: &[&Path]) {
     for path in paths {
-        if path.exists() {
-            if let Err(error) = fs::remove_file(path) {
-                eprintln!("无法清理临时文件 {}: {error}", path.display());
-            }
+        if path.exists()
+            && let Err(error) = fs::remove_file(path)
+        {
+            eprintln!("无法清理临时文件 {}: {error}", path.display());
         }
     }
 }

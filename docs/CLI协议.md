@@ -1,6 +1,6 @@
 # 桌面与 Rust CLI 协议
 
-桌面端不直接写任务数据库。它将一个 JSON 文件交给 smartcut-cli，Rust CLI 校验剪辑计划并负责所有 SQLite 写入。进程参数由 ProcessStartInfo.ArgumentList 按参数逐项传递，不经 shell 拼接。
+桌面端不直接写任务数据库。剪辑和导出使用 JSON 计划文件，媒体探测和识别使用独立的 CLI 命令。Rust CLI 校验参数并负责所有 SQLite 写入。进程参数由 ProcessStartInfo.ArgumentList 按参数逐项传递，不经 shell 拼接。
 
 ## 命令
 
@@ -10,6 +10,9 @@
 | probe --input FILE --json [--ffprobe PATH] | 探测视频及所有音轨 |
 | thumbnail --input FILE --time-ms N [--width PX] [--height PX] --json [--ffmpeg PATH] | 从视频抽取封面帧并写入或复用本地缩略图缓存 |
 | audio-preview --input FILE --stream-index N --start-ms N [--duration-ms N] --json [--ffmpeg PATH] [--ffprobe PATH] | 按 ffprobe 全局流索引提取短试听；时长限 1–5000 毫秒，输出 48 kHz、双声道、16 位 PCM WAV 到系统临时目录。取消通过 stdin 的 `cancel` 命令发送 |
+| `set-asr-config --model-dir PATH --python PATH --json` 或 `set-asr-config --default --json` | 将本地模型目录和解释器保存到 SQLite，或清空这两项设置 |
+| `get-asr-config --json` | 返回 `asrConfig.modelDirectory`、`asrConfig.pythonPath`，未配置的值为 `null` |
+| `transcribe --input FILE --stream-index N [--job-id ID] [--model-dir PATH] [--python PATH] [--language CODE] [--cache-only] [--ffmpeg PATH] [--ffprobe PATH] --json` | 转写一个全局音频流。可关联已存在的任务，返回词级转写 JSON 路径或复用缓存 |
 | set-cache --directory PATH --json；set-cache --default --json | 保存自定义缩略图目录，或恢复默认目录。自定义目录必须已存在 |
 | clear-thumbnails --json | 只清理当前缓存目录顶层文件名符合 64 位十六进制缓存键的 JPG 文件，并返回删除数与释放字节数 |
 | save-plan --plan FILE --json | 验证并保存任务草稿 |
@@ -24,11 +27,36 @@ FFmpeg/ffprobe 路径命令行参数优先级高于 SQLite 设置，再回退到
 
 `set-cache --directory PATH` 将规范化后的已存在目录保存到 SQLite；该设置只对缩略图生效，不会搬移旧缓存。`set-cache --default` 清除自定义值并恢复上述默认目录。`clear-thumbnails` 不递归，只删除缓存根目录中符合 SHA-256 文件名规则的普通 JPG 文件（包括损坏缓存），保留临时文件、子目录和其他用户文件；其他缓存目录内容不会被删除。每次诊断和缩略图响应都会扫描缓存目录以计算占用。
 
+## 本地转写协议
+
+用 `probe` 响应中的音轨 `index` 作为 `--stream-index`。命令行模型和解释器覆盖保存的设置，缺少解释器设置时尝试当前进程的 `python`。必须提供本地模型目录。默认语言为 `zh`，`--language auto` 委托模型判断，也可传引擎支持的语言码。
+
+~~~powershell
+$asrPython = (Resolve-Path '.\.venv-asr\Scripts\python.exe').Path
+.\target\debug\smartcut-cli.exe set-asr-config --model-dir 'D:\模型\tiny' --python $asrPython --json
+.\target\debug\smartcut-cli.exe transcribe --input 'D:\素材\采访.mp4' --stream-index 2 --language zh --json
+~~~
+
+首次识别时，CLI 可以先输出 `event: "progress"` 等 JSON 行。进度值为 0 至 1。worker 的 `complete` 在 Rust 内部消费，桌面只收到进度行及一条最终结果行。调用方应检查 CLI 退出码和最终 `ok` 后再读取证据文件。向 stdin 写一行 `cancel` 可请求取消。缓存命中时可直接返回最终结果。`--cache-only` 只检查缓存：命中仍返回完整结果；未命中返回 `{"ok":true,"cached":false,"cacheKey":"…"}`，不解码音频或启动 Python。
+
+| 成功响应字段 | 含义 |
+|---|---|
+| `ok`、`cached`、`cacheKey` | 成功状态、是否复用及缓存键 |
+| `transcriptPath` | UTF-8 JSON 文件的本地路径 |
+| `segmentCount`、`durationMs` | 句段数和送入引擎的音频时长，毫秒 |
+| `language`、`modelPath` | 引擎返回的语言及本次模型目录 |
+
+结果文件带 `schemaVersion: 1` 和 `protocolVersion: 1`。顶层记录 `provider`、`providerVersion`、`modelPath`、`language`、`languageProbability`、`durationMs` 和 `segments`。每个片段含 `startMs`、`endMs`、`text` 和 `words`。每个词有同单位的起止时间、`text` 和 `probability`。概率可为 `null`，结果均使用源音轨时间。WPF 按片段导入人工选择的字幕。
+
+`diagnostics` 的 `capabilities.ai` 列出引擎、设备、计算类型、模型目录和 Python 路径，`transcription` 表示已实现此功能。实际依赖和权重在执行识别时加载。
+
+`diagnostics.storage.transcriptCacheDirectory` 指向当前数据库父目录下的 `cache/transcripts`，`transcriptCacheBytes` 单列该目录占用，`implementedEvidenceKinds` 含 `transcript`。旧字段 `cacheDirectory`、`cacheBytes`、`implementedKinds` 仍描述缩略图。变更缩略图目录或执行 `clear-thumbnails` 不影响转写缓存。
+
 ## 剪辑计划 schema 3
 
 CLI 接受剪辑计划 schema 1、2 和 3。v2 增加 `outputAudioStreamIndices` 交付音轨选择字段。省略该字段或设置为 `null` 与旧版行为兼容，表示保留所有音轨；空数组表示不输出音频；非空数组按列出的 ffprobe 全局流索引和顺序输出。索引必须唯一且指向音频流，否则导出时会报错。桌面界面默认选中全部交付音轨。
 
-v3 增加可空字段 `analysisAudioStreamIndex`。桌面默认将第一条音轨设为分析轨；用户可试听并另选一条，选择与交付音轨勾选独立保存。旧版计划缺少该字段时恢复为素材的第一条音轨；没有音轨时保持未选择。导出前 Rust 会检查已配置索引仍指向源素材中的音频流。该字段目前用于选择与试听，ASR 和内容分析尚未实现。
+v3 增加可空字段 `analysisAudioStreamIndex`。桌面默认将第一条音轨设为分析轨；用户可试听并另选一条，选择与交付音轨勾选独立保存。旧版计划缺少该字段时恢复为素材的第一条音轨；没有音轨时保持未选择。导出前 Rust 会检查已配置索引仍指向源素材中的音频流。桌面试听和转写均使用该字段选定的音轨，成片使用交付轨列表。
 
 ~~~json
 {

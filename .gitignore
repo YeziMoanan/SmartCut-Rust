@@ -17,3 +17,7 @@
 /local-data/
 .DS_Store
 Thumbs.db
+__pycache__/
+*.py[cod]
+.venv/
+.venv-asr/

@@ -28,3 +28,22 @@ jobs:
         run: cargo test --workspace
       - name: Build WPF application
         run: dotnet build desktop/SmartCut.Desktop/SmartCut.Desktop.csproj -c Release
+
+  asr-worker:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: ai-worker/requirements.txt
+      - name: Test worker with the standard library
+        run: python -m unittest discover -s ai-worker -p "test_*.py" -v
+      - name: Install Windows CPU dependencies
+        run: python -m pip install --only-binary=:all: -r ai-worker/requirements.txt
+      - name: Check dependency compatibility
+        run: python -m pip check
+      - name: Import the ASR runtime
+        run: python -c "from faster_whisper import WhisperModel; import ctranslate2"

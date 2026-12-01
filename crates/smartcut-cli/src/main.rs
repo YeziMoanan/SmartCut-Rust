@@ -1,3 +1,4 @@
+mod ai;
 mod media;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -101,6 +102,9 @@ fn run() -> Result<()> {
         "probe" => media::probe_command(&options)?,
         "thumbnail" => media::thumbnail_command(&options)?,
         "audio-preview" => media::audio_preview_command(&options)?,
+        "set-asr-config" => ai::configure_asr(&options)?,
+        "get-asr-config" => ai::get_asr_config()?,
+        "transcribe" => ai::transcribe_command(&options)?,
         "clear-thumbnails" => media::clear_thumbnails_command()?,
         "save-plan" => save_plan(&options)?,
         "list-jobs" => list_jobs()?,
@@ -121,6 +125,9 @@ fn print_help() {
          smartcut-cli probe --input FILE [--ffprobe PATH] [--json]\n\
          smartcut-cli thumbnail --input FILE --time-ms N [--width PX] [--height PX] [--ffmpeg PATH] [--json]\n\
          smartcut-cli audio-preview --input FILE --stream-index N --start-ms N [--duration-ms N] [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
+         smartcut-cli set-asr-config --model-dir PATH --python PATH [--json]\n\
+         smartcut-cli get-asr-config [--json]\n\
+         smartcut-cli transcribe --input FILE --stream-index N [--model-dir PATH] [--python PATH] [--language CODE|auto] [--cache-only] [--json]\n\
          smartcut-cli save-plan --plan FILE [--json]\n\
          smartcut-cli list-jobs [--json]\n\
          smartcut-cli load-plan --id JOB_ID [--json]\n\
@@ -134,6 +141,7 @@ fn print_help() {
     println!(
         "         audio-preview 最长 5000 ms，只输出临时 PCM WAV；使用 --json 返回试听文件位置。"
     );
+    println!("         transcribe 离线使用本地 faster-whisper CPU int8 模型；不会自动下载权重。");
 }
 
 fn parse_options(args: Vec<String>) -> Result<BTreeMap<String, String>> {
@@ -144,7 +152,7 @@ fn parse_options(args: Vec<String>) -> Result<BTreeMap<String, String>> {
             bail!("无法识别的参数: {argument}");
         }
         let key = argument.trim_start_matches('-').to_owned();
-        if matches!(key.as_str(), "json" | "default") {
+        if matches!(key.as_str(), "json" | "default" | "cache-only") {
             options.insert(key, "true".to_owned());
         } else {
             let value = iter

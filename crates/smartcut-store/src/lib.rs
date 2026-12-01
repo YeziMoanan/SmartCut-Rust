@@ -1,4 +1,4 @@
-//! SQLite persistence for plans, job summaries, artifacts, and local settings.
+//! SQLite persistence for plans, job summaries, artifacts, transcripts, and local settings.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use smartcut_core::EditPlan;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -26,6 +26,8 @@ pub enum StoreError {
     InvalidStatus(String),
     #[error("invalid artifact metadata: {0}")]
     InvalidArtifact(String),
+    #[error("invalid transcription evidence: {0}")]
+    InvalidTranscription(String),
     #[error("failed to create database directory: {0}")]
     CreateDirectory(#[from] std::io::Error),
 }
@@ -63,6 +65,59 @@ pub struct ArtifactMetadata {
     pub verified: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TranscriptStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(StoreError::InvalidTranscription(format!(
+                "unknown status {other}"
+            ))),
+        }
+    }
+}
+
+/// Metadata for a cached transcript. The transcript JSON itself stays on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptRecord {
+    pub cache_key: String,
+    pub job_id: Option<String>,
+    pub source_path: String,
+    pub model_fingerprint: String,
+    pub model_path: String,
+    pub stream_index: u32,
+    pub result_path: Option<String>,
+    pub status: TranscriptStatus,
+    pub error_message: Option<String>,
+    /// Unix time in milliseconds.
+    /// The value supplied to `upsert_transcript` is ignored and replaced by the store.
+    pub updated_at: i64,
+}
+
 pub struct Store {
     connection: Connection,
 }
@@ -70,13 +125,12 @@ pub struct Store {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
-        if path != Path::new(":memory:") {
-            if let Some(parent) = path
+        if path != Path::new(":memory:")
+            && let Some(parent) = path
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
-            {
-                std::fs::create_dir_all(parent)?;
-            }
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let connection = Connection::open(path)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -155,6 +209,109 @@ impl Store {
         payload
             .map(|payload| serde_json::from_str(&payload).map_err(StoreError::from))
             .transpose()
+    }
+
+    /// Insert or update transcript metadata by the globally stable cache key.
+    /// Transcript JSON remains in the cache directory; only its relative path is stored here.
+    pub fn upsert_transcript(
+        &mut self,
+        record: &TranscriptRecord,
+    ) -> Result<TranscriptRecord, StoreError> {
+        validate_transcript_record(record)?;
+
+        let transaction = self.connection.transaction()?;
+        if let Some(job_id) = record.job_id.as_deref() {
+            let exists = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1)",
+                [job_id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !exists {
+                return Err(StoreError::UnknownJob(job_id.to_owned()));
+            }
+        }
+
+        let previous_timestamp: i64 = transaction.query_row(
+            "SELECT COALESCE(MAX(updated_at), 0) FROM transcripts",
+            [],
+            |row| row.get(0),
+        )?;
+        let updated_at = unix_time_millis().max(previous_timestamp.saturating_add(1));
+        transaction.execute(
+            "INSERT INTO transcripts
+                (cache_key, job_id, source_path, model_fingerprint, model_path, stream_index,
+                 result_path, status, error_message, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                job_id = excluded.job_id,
+                source_path = excluded.source_path,
+                model_fingerprint = excluded.model_fingerprint,
+                model_path = excluded.model_path,
+                stream_index = excluded.stream_index,
+                result_path = excluded.result_path,
+                status = excluded.status,
+                error_message = excluded.error_message,
+                updated_at = excluded.updated_at",
+            params![
+                record.cache_key,
+                record.job_id,
+                record.source_path,
+                record.model_fingerprint,
+                record.model_path,
+                record.stream_index,
+                record.result_path,
+                record.status.as_str(),
+                record.error_message,
+                updated_at,
+            ],
+        )?;
+        transaction.commit()?;
+
+        self.get_transcript(&record.cache_key)?.ok_or_else(|| {
+            StoreError::InvalidTranscription("upserted row could not be read".into())
+        })
+    }
+
+    /// Find transcript metadata for its globally stable analysis cache key.
+    pub fn get_transcript(&self, cache_key: &str) -> Result<Option<TranscriptRecord>, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT cache_key, job_id, source_path, model_fingerprint, model_path, stream_index,
+                        result_path, status, error_message, updated_at
+                 FROM transcripts WHERE cache_key = ?1",
+                [cache_key],
+                transcript_from_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// List transcript cache entries associated with a job, newest first.
+    pub fn list_transcripts(&self, job_id: &str) -> Result<Vec<TranscriptRecord>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT cache_key, job_id, source_path, model_fingerprint, model_path, stream_index,
+                    result_path, status, error_message, updated_at
+             FROM transcripts WHERE job_id = ?1
+             ORDER BY updated_at DESC, cache_key ASC",
+        )?;
+        let rows = statement.query_map([job_id], transcript_from_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Return the most recently updated transcript entry associated with a job.
+    pub fn latest_transcript(&self, job_id: &str) -> Result<Option<TranscriptRecord>, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT cache_key, job_id, source_path, model_fingerprint, model_path, stream_index,
+                        result_path, status, error_message, updated_at
+                 FROM transcripts WHERE job_id = ?1
+                 ORDER BY updated_at DESC, cache_key ASC LIMIT 1",
+                [job_id],
+                transcript_from_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
     }
 
     /// Record an output after the caller has independently verified it.
@@ -316,7 +473,7 @@ impl Store {
     }
 
     fn migrate(&mut self) -> Result<(), StoreError> {
-        let current: i64 = self
+        let mut current: i64 = self
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))?;
         if current > SCHEMA_VERSION {
@@ -363,6 +520,37 @@ impl Store {
             )?;
             transaction.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![1, unix_time_seconds()],
+            )?;
+            transaction.pragma_update(None, "user_version", 1)?;
+            transaction.commit()?;
+            current = 1;
+        }
+        if current == 1 {
+            let transaction = self.connection.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE transcripts (
+                    cache_key TEXT PRIMARY KEY NOT NULL
+                        CHECK (length(cache_key) = 64 AND cache_key NOT GLOB '*[^0-9a-f]*'),
+                    job_id TEXT REFERENCES jobs(job_id) ON DELETE SET NULL,
+                    source_path TEXT NOT NULL,
+                    model_fingerprint TEXT NOT NULL
+                        CHECK (length(model_fingerprint) = 64 AND model_fingerprint NOT GLOB '*[^0-9a-f]*'),
+                    model_path TEXT NOT NULL,
+                    stream_index INTEGER NOT NULL CHECK (stream_index BETWEEN 0 AND 4294967295),
+                    result_path TEXT,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'completed', 'failed', 'cancelled')),
+                    error_message TEXT,
+                    updated_at INTEGER NOT NULL,
+                    CHECK (
+                        (status = 'completed' AND result_path IS NOT NULL AND error_message IS NULL)
+                        OR (status != 'completed' AND result_path IS NULL)
+                    )
+                 );
+                 CREATE INDEX transcripts_job_idx ON transcripts(job_id, updated_at DESC, cache_key ASC);",
+            )?;
+            transaction.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                 params![SCHEMA_VERSION, unix_time_seconds()],
             )?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -370,6 +558,131 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn validate_transcript_record(record: &TranscriptRecord) -> Result<(), StoreError> {
+    validate_sha256("cache key", &record.cache_key)?;
+    validate_sha256("model fingerprint", &record.model_fingerprint)?;
+    if let Some(job_id) = record.job_id.as_deref() {
+        validate_text("job ID", job_id, 512)?;
+    }
+    validate_text("source path", &record.source_path, 32_768)?;
+    validate_text("model path", &record.model_path, 32_768)?;
+    if !Path::new(&record.source_path).is_absolute() {
+        return Err(StoreError::InvalidTranscription(
+            "source path must be absolute".to_owned(),
+        ));
+    }
+    if !Path::new(&record.model_path).is_absolute() {
+        return Err(StoreError::InvalidTranscription(
+            "model path must be absolute".to_owned(),
+        ));
+    }
+
+    if let Some(path) = record.result_path.as_deref() {
+        validate_relative_json_path(path)?;
+    }
+    match record.status {
+        TranscriptStatus::Completed if record.result_path.is_none() => {
+            return Err(StoreError::InvalidTranscription(
+                "completed transcript requires a result JSON path".to_owned(),
+            ));
+        }
+        TranscriptStatus::Completed if record.error_message.is_some() => {
+            return Err(StoreError::InvalidTranscription(
+                "completed transcript cannot contain an error message".to_owned(),
+            ));
+        }
+        status if status != TranscriptStatus::Completed && record.result_path.is_some() => {
+            return Err(StoreError::InvalidTranscription(
+                "only completed transcripts can reference a result JSON path".to_owned(),
+            ));
+        }
+        _ => {}
+    }
+    if let Some(error) = record.error_message.as_deref() {
+        validate_text("error message", error, 4_096)?;
+    }
+    Ok(())
+}
+
+fn validate_sha256(label: &str, value: &str) -> Result<(), StoreError> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(StoreError::InvalidTranscription(format!(
+            "{label} must be a 64-character lowercase SHA-256 hex digest"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_text(label: &str, value: &str, max_bytes: usize) -> Result<(), StoreError> {
+    if value.trim().is_empty() {
+        return Err(StoreError::InvalidTranscription(format!(
+            "{label} must not be empty"
+        )));
+    }
+    if value.len() > max_bytes || value.contains('\0') {
+        return Err(StoreError::InvalidTranscription(format!(
+            "{label} exceeds the supported size or contains a null byte"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_relative_json_path(value: &str) -> Result<(), StoreError> {
+    if value.is_empty()
+        || value.len() > 4_096
+        || value.contains('\0')
+        || value.contains('\\')
+        || value.contains(':')
+        || !value.to_ascii_lowercase().ends_with(".json")
+        || value
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+    {
+        return Err(StoreError::InvalidTranscription(
+            "result path must be a safe relative path to a JSON file using '/' separators"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn transcript_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptRecord> {
+    let stream_index = row.get::<_, i64>(5)?;
+    let status_text = row.get::<_, String>(7)?;
+    let status = TranscriptStatus::parse(&status_text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            7,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                error.to_string(),
+            )),
+        )
+    })?;
+    Ok(TranscriptRecord {
+        cache_key: row.get(0)?,
+        job_id: row.get(1)?,
+        source_path: row.get(2)?,
+        model_fingerprint: row.get(3)?,
+        model_path: row.get(4)?,
+        stream_index: u32::try_from(stream_index).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                5,
+                rusqlite::types::Type::Integer,
+                Box::new(error),
+            )
+        })?,
+        result_path: row.get(6)?,
+        status,
+        error_message: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
 }
 
 fn validate_export_artifacts(
@@ -447,6 +760,13 @@ fn unix_time_seconds() -> i64 {
         .as_secs() as i64
 }
 
+fn unix_time_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +808,22 @@ mod tests {
         ]
     }
 
+    fn transcript(status: TranscriptStatus) -> TranscriptRecord {
+        TranscriptRecord {
+            cache_key: "a".repeat(64),
+            job_id: Some("job-asr".into()),
+            source_path: "C:\\素材\\input.mp4".into(),
+            model_fingerprint: "b".repeat(64),
+            model_path: "C:\\models\\whisper-large".into(),
+            stream_index: 4,
+            result_path: (status == TranscriptStatus::Completed)
+                .then(|| "transcripts/aaaaaaaa.json".into()),
+            status,
+            error_message: None,
+            updated_at: 0,
+        }
+    }
+
     #[test]
     fn saves_and_restores_a_plan_and_jobs() {
         let mut store = Store::open(":memory:").unwrap();
@@ -497,6 +833,161 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].status, "draft");
         assert_eq!(jobs[0].revision, 2);
+    }
+
+    #[test]
+    fn transcript_metadata_upserts_and_can_be_looked_up_and_listed() {
+        let mut store = Store::open(":memory:").unwrap();
+        store.save_draft(&plan("job-asr")).unwrap();
+
+        let pending = store
+            .upsert_transcript(&transcript(TranscriptStatus::Pending))
+            .unwrap();
+        assert_eq!(pending.status, TranscriptStatus::Pending);
+        assert!(pending.result_path.is_none());
+        assert!(pending.updated_at > 0);
+
+        let completed = TranscriptRecord {
+            status: TranscriptStatus::Completed,
+            ..transcript(TranscriptStatus::Completed)
+        };
+        let completed = store.upsert_transcript(&completed).unwrap();
+        assert_eq!(completed.status, TranscriptStatus::Completed);
+        assert_eq!(completed.stream_index, 4);
+        assert_eq!(
+            completed.result_path.as_deref(),
+            Some("transcripts/aaaaaaaa.json")
+        );
+        assert!(completed.updated_at > pending.updated_at);
+        assert_eq!(
+            store.get_transcript(&completed.cache_key).unwrap(),
+            Some(completed.clone())
+        );
+        assert_eq!(
+            store.list_transcripts("job-asr").unwrap(),
+            vec![completed.clone()]
+        );
+        assert_eq!(store.latest_transcript("job-asr").unwrap(), Some(completed));
+        assert!(store.get_transcript(&"f".repeat(64)).unwrap().is_none());
+
+        let unassociated = TranscriptRecord {
+            cache_key: "d".repeat(64),
+            job_id: None,
+            ..transcript(TranscriptStatus::Running)
+        };
+        assert_eq!(store.upsert_transcript(&unassociated).unwrap().job_id, None);
+    }
+
+    #[test]
+    fn transcript_errors_are_optional_and_invalid_paths_and_jobs_are_rejected() {
+        let mut store = Store::open(":memory:").unwrap();
+        store.save_draft(&plan("job-asr")).unwrap();
+
+        let cancelled = TranscriptRecord {
+            status: TranscriptStatus::Cancelled,
+            error_message: Some("用户取消".into()),
+            ..transcript(TranscriptStatus::Cancelled)
+        };
+        assert_eq!(
+            store
+                .upsert_transcript(&cancelled)
+                .unwrap()
+                .error_message
+                .as_deref(),
+            Some("用户取消")
+        );
+
+        let failed_without_detail = TranscriptRecord {
+            cache_key: "c".repeat(64),
+            status: TranscriptStatus::Failed,
+            ..transcript(TranscriptStatus::Failed)
+        };
+        assert_eq!(
+            store
+                .upsert_transcript(&failed_without_detail)
+                .unwrap()
+                .error_message,
+            None
+        );
+
+        let mut invalid_path = transcript(TranscriptStatus::Completed);
+        invalid_path.result_path = Some("../outside/result.json".into());
+        assert!(matches!(
+            store.upsert_transcript(&invalid_path),
+            Err(StoreError::InvalidTranscription(_))
+        ));
+
+        let mut unknown_job = transcript(TranscriptStatus::Pending);
+        unknown_job.job_id = Some("missing-job".into());
+        assert!(matches!(
+            store.upsert_transcript(&unknown_job),
+            Err(StoreError::UnknownJob(_))
+        ));
+
+        let mut absolute_result = transcript(TranscriptStatus::Completed);
+        absolute_result.result_path = Some("C:/cache/transcript.json".into());
+        assert!(matches!(
+            store.upsert_transcript(&absolute_result),
+            Err(StoreError::InvalidTranscription(_))
+        ));
+    }
+
+    #[test]
+    fn migrates_existing_v1_database_without_losing_jobs() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+                 CREATE TABLE jobs (
+                    job_id TEXT PRIMARY KEY NOT NULL,
+                    source_path TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    revision INTEGER NOT NULL CHECK (revision >= 0),
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE plans (
+                    job_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    schema_version INTEGER NOT NULL,
+                    revision INTEGER NOT NULL CHECK (revision >= 0),
+                    payload_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE artifacts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+                    sha256 TEXT,
+                    verified INTEGER NOT NULL CHECK (verified IN (0, 1)),
+                    created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1);
+                 INSERT INTO jobs (job_id, source_path, status, revision, created_at, updated_at)
+                    VALUES ('job-existing', 'C:/media/input.mp4', 'draft', 3, 1, 2);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        let mut store = Store { connection };
+        store.migrate().unwrap();
+
+        let version: i64 = store
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(store.list_jobs().unwrap()[0].job_id, "job-existing");
+        assert_eq!(store.list_transcripts("job-existing").unwrap(), Vec::new());
+        let migration_count: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(migration_count, 2);
     }
 
     #[test]
