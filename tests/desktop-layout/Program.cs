@@ -19,7 +19,7 @@ static class DesktopLayout
 
     static void Run(string[] args)
     {
-        if (args is not ["timing"] and not ["layout"]) throw new ArgumentException("Expected timing or layout.");
+        if (args is not ["timing"] and not ["layout"] and not ["sound", _, _]) throw new ArgumentException("Expected timing, layout or sound CLI SOURCE.");
         using var state = new IsolatedDirectory();
         var app = new App();
         app.InitializeComponent();
@@ -27,6 +27,12 @@ static class DesktopLayout
         var main = new MainWindow();
         var constructMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         var measurements = new List<object>();
+        if (args is ["sound", var cli, var fixture])
+        {
+            SoundProtection.Check(main, cli, fixture);
+            AssertUnpresented(main);
+            return;
+        }
 
         if (args[0] == "layout")
         {

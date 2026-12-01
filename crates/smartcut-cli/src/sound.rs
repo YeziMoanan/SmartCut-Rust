@@ -171,7 +171,7 @@ pub(crate) fn run<T: Send + 'static>(
     parsed.map(Ok).or(rest).context("缺少媒体工具结果")?
 }
 
-fn duration(path: &Path, ffprobe: &Path, index: u32, cancel: &AtomicBool) -> Result<u64> {
+fn duration(path: &Path, ffprobe: &Path, indices: &[u32], cancel: &AtomicBool) -> Result<u64> {
     let doc: serde_json::Value = run(
         Command::new(ffprobe)
             .args([
@@ -191,13 +191,16 @@ fn duration(path: &Path, ffprobe: &Path, index: u32, cancel: &AtomicBool) -> Res
             Ok(serde_json::from_slice(&bytes)?)
         },
     )?;
-    ensure!(
-        doc["streams"].as_array().is_some_and(|streams| streams
-            .iter()
-            .any(|s| s["index"].as_u64() == Some(index.into())
-                && s["codec_type"].as_str() == Some("audio"))),
-        "所选全局流索引 {index} 不属于音轨"
-    );
+    let streams = doc["streams"].as_array().context("素材缺少轨道信息")?;
+    for &index in indices {
+        ensure!(
+            streams
+                .iter()
+                .any(|s| s["index"].as_u64() == Some(index.into())
+                    && s["codec_type"].as_str() == Some("audio")),
+            "所选全局流索引 {index} 不属于音轨"
+        );
+    }
     let secs = doc["format"]["duration"]
         .as_str()
         .context("素材缺少时长")?
@@ -207,6 +210,44 @@ fn duration(path: &Path, ffprobe: &Path, index: u32, cancel: &AtomicBool) -> Res
         "素材时长无效"
     );
     Ok((secs * 1000.0).round() as u64)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuxiliaryActivity<'a> {
+    stream_index: u32,
+    role: &'a str,
+    minimum_quiet_ms: u64,
+    protected: Vec<smartcut_core::suggestion::Span>,
+}
+
+// Both decoders use the same source clock and produce disjoint sorted intervals.
+fn intersect_activity(
+    voice: &[Interval],
+    auxiliary: &[Interval],
+) -> Result<Vec<smartcut_core::suggestion::Span>> {
+    let mut protected = Vec::new();
+    let mut quiet = voice.iter().filter(|row| row.kind == "silence").peekable();
+    let mut active = auxiliary
+        .iter()
+        .filter(|row| row.kind == "activity")
+        .peekable();
+    while let (Some(v), Some(a)) = (quiet.peek(), active.peek()) {
+        let (voice_end, aux_end) = (v.end_ms, a.end_ms);
+        let start_ms = v.start_ms.max(a.start_ms);
+        let end_ms = voice_end.min(aux_end);
+        if start_ms < end_ms {
+            ensure!(protected.len() < MAX_INTERVALS, "辅助轨保护区间过多");
+            protected.push(smartcut_core::suggestion::Span { start_ms, end_ms });
+        }
+        if voice_end <= aux_end {
+            quiet.next();
+        }
+        if aux_end <= voice_end {
+            active.next();
+        }
+    }
+    Ok(protected)
 }
 
 fn detect(
@@ -283,7 +324,23 @@ pub(crate) fn analyze(options: &BTreeMap<String, String>) -> Result<()> {
     let cancel = cancel_flag();
     let ffprobe = require_tool(options, "ffprobe", "ffprobe_path")?;
     let ffmpeg = require_tool(options, "ffmpeg", "ffmpeg_path")?;
-    let duration_ms = duration(&source, &ffprobe, index, &cancel)?;
+    let auxiliary = match (options.get("aux-stream-index"), options.get("aux-role")) {
+        (None, None) => None,
+        (Some(idx), Some(role)) => {
+            let idx: u32 = idx.parse().context("辅助轨索引必须为非负整数")?;
+            ensure!(index != idx, "请选择与人声分析轨不同的辅助音轨");
+            ensure!(
+                matches!(role.as_str(), "game" | "music" | "action"),
+                "辅助轨角色应为 game、music 或 action"
+            );
+            Some((idx, role.as_str()))
+        }
+        _ => anyhow::bail!("请选择辅助音轨及其角色"),
+    };
+    let indices: Vec<_> = std::iter::once(index)
+        .chain(auxiliary.map(|(i, _)| i))
+        .collect();
+    let duration_ms = duration(&source, &ffprobe, &indices, &cancel)?;
     let intervals = detect(
         &source,
         &ffmpeg,
@@ -293,8 +350,28 @@ pub(crate) fn analyze(options: &BTreeMap<String, String>) -> Result<()> {
         duration_ms,
         &cancel,
     )?;
+    let auxiliary = if let Some((stream_index, role)) = auxiliary {
+        let minimum_quiet_ms = minimum.min(50);
+        let activity = detect(
+            &source,
+            &ffmpeg,
+            stream_index,
+            threshold,
+            minimum_quiet_ms,
+            duration_ms,
+            &cancel,
+        )?;
+        Some(AuxiliaryActivity {
+            stream_index,
+            role,
+            minimum_quiet_ms,
+            protected: intersect_activity(&intervals, &activity)?,
+        })
+    } else {
+        None
+    };
     check_cancel(&cancel)?;
-    emit_analysis(index, duration_ms, threshold, minimum, intervals)
+    emit_analysis(index, duration_ms, threshold, minimum, intervals, auxiliary)
 }
 
 pub(crate) fn cancel_flag() -> Arc<AtomicBool> {
@@ -328,21 +405,24 @@ fn emit_analysis(
     threshold: f64,
     minimum: u64,
     intervals: Vec<Interval>,
+    auxiliary: Option<AuxiliaryActivity<'_>>,
 ) -> Result<()> {
     // Serialize rows directly instead of duplicating the full evidence array as a serde_json::Value.
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
-    struct Analysis {
+    struct Analysis<'a> {
         stream_index: u32,
         duration_ms: u64,
         threshold_db: f64,
         minimum_ms: u64,
         intervals: Vec<Interval>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auxiliary: Option<AuxiliaryActivity<'a>>,
     }
     #[derive(Serialize)]
-    struct Response {
+    struct Response<'a> {
         ok: bool,
-        analysis: Analysis,
+        analysis: Analysis<'a>,
     }
     let result = Response {
         ok: true,
@@ -352,6 +432,7 @@ fn emit_analysis(
             threshold_db: threshold,
             minimum_ms: minimum,
             intervals,
+            auxiliary,
         },
     };
     use std::io::Write;
@@ -430,9 +511,9 @@ mod tests {
             String::from_utf8_lossy(&encoded.stderr)
         );
         let flag = AtomicBool::new(false);
-        let total = duration(&path, ffprobe, 2, &flag).unwrap();
+        let total = duration(&path, ffprobe, &[1, 2], &flag).unwrap();
         assert_eq!(total, 5000);
-        assert!(duration(&path, ffprobe, 0, &flag).is_err());
+        assert!(duration(&path, ffprobe, &[0], &flag).is_err());
         for (index, expected) in [
             (
                 1,

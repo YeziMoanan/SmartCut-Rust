@@ -340,6 +340,10 @@
                         <StackPanel>
                             <TextBlock Text="声音区间" FontSize="14" FontWeight="Bold" />
                             <TextBlock Text="连续 0.5 秒低于 −45 dB 的片段会标为低音量，供试听复核。" TextWrapping="Wrap" FontSize="10" Foreground="#78808D" Margin="0,4,0,7" />
+                            <TextBlock Text="保护独立辅助轨" Style="{StaticResource SectionLabel}"/>
+                            <TextBlock Text="把分析轨选为人声，再指定另一个录音轨的角色。人声停顿时仍有活动的辅助轨区间会进入候选。" TextWrapping="Wrap" FontSize="10" Foreground="#637086" Margin="0,3,0,4"/>
+                            <ComboBox x:Name="AuxiliaryTrackBox" DisplayMemberPath="Label" AutomationProperties.Name="辅助轨及声音角色"
+                                      SelectionChanged="AuxiliaryTrack_Changed" Margin="0,0,0,7" />
                             <WrapPanel>
                                 <Button x:Name="AnalyzeSoundButton" Content="分析音量" Style="{StaticResource ActionButton}" Padding="8,5" Click="AnalyzeSound_Click" />
                                 <Button x:Name="CancelSoundButton" Content="取消" IsEnabled="False" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" Click="CancelSound_Click" />
@@ -352,7 +356,7 @@
                                 <DataGrid.Columns>
                                     <DataGridTextColumn Header="开始（秒）" Binding="{Binding StartSeconds, StringFormat=F3}" Width="*" />
                                     <DataGridTextColumn Header="结束（秒）" Binding="{Binding EndSeconds, StringFormat=F3}" Width="*" />
-                                    <DataGridTextColumn Header="声音" Binding="{Binding Label}" Width="*" />
+                                    <DataGridTextColumn Header="声音" Binding="{Binding Label}" Width="1.6*" />
                                 </DataGrid.Columns>
                             </DataGrid>
                         </StackPanel>
