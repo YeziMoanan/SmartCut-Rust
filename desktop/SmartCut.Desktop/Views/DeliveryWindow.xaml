@@ -9,9 +9,12 @@
     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"><Border Background="White" CornerRadius="14" Padding="16"><StackPanel x:Name="Options">
       <CheckBox x:Name="Stems" Content="逐轨导出 WAV" IsChecked="True" Margin="0,0,0,12"/>
       <CheckBox x:Name="Burn" Content="把本次交付的字幕烧录到画面" Margin="0,0,0,12"/>
+      <CheckBox x:Name="Fade" Content="在剪切点加入淡黑转场" Margin="0,0,0,12"/>
       <CheckBox x:Name="Normalize" Content="将音轨混为一轨并调整响度（目标 −16 LUFS）" Margin="0,0,0,14"/>
       <DockPanel><Button DockPanel.Dock="Right" Content="清除" Click="ClearMusic_Click" Margin="6,0,0,0"/>
-        <Button Content="选择配乐文件…" Click="Music_Click" HorizontalAlignment="Left"/></DockPanel>
+        <StackPanel Orientation="Horizontal"><Button Content="选择配乐文件…" Click="Music_Click"/>
+          <Button Content="浏览曲库目录…" Click="Library_Click" Margin="6,0,0,0"/></StackPanel></DockPanel>
+      <ComboBox x:Name="Library" Visibility="Collapsed" SelectionChanged="Library_Changed" Margin="0,5,0,0" AutomationProperties.Name="本地曲库曲目" DisplayMemberPath="Name"/>
       <TextBlock x:Name="MusicName" Text="未选择配乐" TextTrimming="CharacterEllipsis" Foreground="#566171" Margin="0,6,0,8"/>
       <DockPanel><TextBlock Text="配乐增益" DockPanel.Dock="Left"/><TextBlock Width="70" DockPanel.Dock="Right" TextAlignment="Right"
         Text="{Binding ElementName=Gain, Path=Value, StringFormat={}{0:0} dB}"/>

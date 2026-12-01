@@ -1,6 +1,7 @@
 //! SQLite persistence for plans, job summaries, artifacts, transcripts, and local settings.
 
 mod backup;
+mod delivered_plan;
 pub mod queue;
 
 use std::path::Path;
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use smartcut_core::EditPlan;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -678,6 +679,9 @@ impl Store {
             tx.pragma_update(None, "user_version", 4)?;
             tx.commit()?;
         }
+        if current < 5 {
+            self.migrate_delivered_plan()?;
+        }
         Ok(())
     }
 }
@@ -1140,7 +1144,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(migration_count, 4);
+        assert_eq!(migration_count, SCHEMA_VERSION);
     }
 
     #[test]

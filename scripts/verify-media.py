@@ -130,6 +130,36 @@ def verify_delivery(args, root):
     repeat = subprocess.run(command, capture_output=True, env=env, timeout=15)
     if repeat.returncode == 0:
         raise AssertionError("delivery accepted an existing directory")
+    # Change the editable draft after export. The derived version must still
+    # fade at the seam in the committed video, with identical frame timestamps.
+    modified = json.loads((root / "two-cuts.json").read_text(encoding="utf-8"))
+    modified["keep"] = [{"startSeconds": 0, "endSeconds": 5}]
+    modified["subtitles"] = []
+    new_plan = root / "later-draft.json"
+    new_plan.write_text(json.dumps(modified), encoding="utf-8")
+    run(args.cli, "save-plan", "--plan", new_plan, "--json", env=env)
+    fade_dir = root / "淡黑"
+    fade = json.loads(run(args.cli, "delivery", "--id", "two-cuts", "--fade", "true",
+                          "--directory", fade_dir, "--ffmpeg", args.ffmpeg, "--ffprobe",
+                          args.ffprobe, env=env).splitlines()[-1])
+    faded = fade_dir / "delivery.mp4"
+    if fade["delivery"]["fadeSeamsSeconds"] != [2.0] or frame_times(args.ffprobe, source) != frame_times(args.ffprobe, faded):
+        raise AssertionError("transition did not preserve the frozen timeline")
+    def brightness(path, time):
+        pixels = run(args.ffmpeg, "-v", "error", "-ss", str(time), "-i", path, "-frames:v",
+                     "1", "-vf", "format=gray", "-f", "rawvideo", "-")
+        return sum(pixels) / len(pixels)
+    for t in (1.5, 2.5):
+        if abs(brightness(source, t) - brightness(faded, t)) > 2:
+            raise AssertionError("transition modified frames outside the seam window")
+    dark = brightness(faded, 2.0)
+    shoulder = brightness(faded, 1.9)
+    if not (dark < 4 and 15 < shoulder < 0.75 * brightness(source, 1.9)):
+        raise AssertionError(f"transition luminance curve incorrect: center={dark:.1f}, shoulder={shoulder:.1f}")
+    for track, freq in enumerate((440, 880)):
+        verify_audio(args.ffmpeg, faded, track, freq, [1.975, 2.0])
+    if "00:00:02,000 --> 00:00:02,100" not in (root / "two-cuts.srt").read_text(encoding="utf-8-sig"):
+        raise AssertionError("frozen subtitle clock lost")
     row = dict(case="delivery", stems=2, mixedAudioTracks=1, frames=120)
     print(json.dumps(row), flush=True)
     return row

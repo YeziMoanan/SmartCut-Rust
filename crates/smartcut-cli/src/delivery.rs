@@ -75,6 +75,7 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
     let stems = selected(options, "stems")?;
     let burn = selected(options, "burn")?;
     let normalize = selected(options, "normalize")?;
+    let fade = selected(options, "fade")?;
     let bgm = options
         .get("bgm")
         .map(fs::canonicalize)
@@ -90,14 +91,15 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
         "配乐音量范围为 −60 至 0 dB"
     );
     ensure!(
-        stems || burn || normalize || bgm.is_some(),
+        stems || burn || normalize || fade || bgm.is_some(),
         "请至少选择一个交付选项"
     );
     ensure!(!output.exists(), "目标目录已存在，请选择新的目录");
     let ffmpeg = media::require_tool(options, "ffmpeg", "ffmpeg_path")?;
     let ffmpeg = fs::canonicalize(ffmpeg)?;
     let ffprobe = media::require_tool(options, "ffprobe", "ffprobe_path")?;
-    let records = store()?.list_artifacts(job)?;
+    let database = store()?;
+    let records = database.list_artifacts(job)?;
     let index = records
         .iter()
         .rposition(|r| r.kind == "video" && r.verified)
@@ -105,6 +107,28 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
     let cancel = media::cancellation_receiver();
     let source = verified_file(&records[index], &cancel)?;
     let (input, duration) = media::probe_file(&source, &ffprobe)?;
+    let mut transition_filters = Vec::new();
+    let mut seam_times = Vec::new();
+    if fade {
+        let plan = database
+            .artifact_plan(records[index].id)?
+            .context("这个成片没有冻结的切点记录。请重新导出 MP4 后设置转场。")?;
+        let mut clock = 0.0;
+        for pair in plan.keep.windows(2) {
+            let left = plan.time_base.ticks_to_seconds(pair[0].duration());
+            let right = plan.time_base.ticks_to_seconds(pair[1].duration());
+            clock += left;
+            if pair[0].end == pair[1].start {
+                continue;
+            }
+            let half = 0.2_f64.min(left / 2.0).min(right / 2.0);
+            let start = clock - half;
+            let end = clock + half;
+            transition_filters.push(format!("fade=t=out:st={start:.6}:d={half:.6}:enable='between(t,{start:.6},{clock:.6})',fade=t=in:st={clock:.6}:d={half:.6}:enable='between(t,{clock:.6},{end:.6})'"));
+            seam_times.push(clock);
+        }
+        ensure!(!seam_times.is_empty(), "当前成片没有可应用转场的剪切点");
+    }
     let tracks = input["audio"].as_array().context("无法读取成片音轨")?.len();
     ensure!(!stems || tracks > 0, "成片没有可导出的音轨");
     let mix = bgm.is_some() || normalize;
@@ -156,7 +180,7 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
             files.push(name);
         }
     }
-    if mix || burn {
+    if mix || burn || fade {
         let mut c = new_command();
         if let Some(path) = &bgm {
             c.args(["-stream_loop", "-1", "-i"]).arg(path);
@@ -168,11 +192,18 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
                 .context("找不到与成片对应的字幕")?;
             ensure!(srt.size_bytes > 0, "成片字幕为空，请先添加字幕");
             fs::copy(verified_file(srt, &cancel)?, work.0.join("captions.srt"))?;
+            transition_filters.push("subtitles=filename=captions.srt".into());
+        }
+        if !transition_filters.is_empty() {
+            fs::write(
+                work.0.join("delivery.ffgraph"),
+                transition_filters.join(","),
+            )?;
             c.args([
                 "-map",
                 "0:v:0",
-                "-vf",
-                "subtitles=filename=captions.srt",
+                "-filter_script:v",
+                "delivery.ffgraph",
                 "-c:v",
                 "libx264",
                 "-crf",
@@ -244,8 +275,11 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
         if burn {
             fs::remove_file(work.0.join("captions.srt"))?;
         }
+        if !transition_filters.is_empty() {
+            fs::remove_file(work.0.join("delivery.ffgraph"))?;
+        }
     }
-    let manifest = json!({"schemaVersion":1,"jobId":job,"sourceSha256":records[index].sha256,"durationSeconds":duration,"sourceAudioTracks":tracks,"bgm":bgm.is_some(),"bgmDb":gain,"normalized":normalize,"burnedSubtitles":burn,"files":files});
+    let manifest = json!({"schemaVersion":1,"jobId":job,"sourceSha256":records[index].sha256,"durationSeconds":duration,"sourceAudioTracks":tracks,"bgm":bgm.is_some(),"bgmDb":gain,"normalized":normalize,"burnedSubtitles":burn,"fadeSeamsSeconds":seam_times,"files":files});
     fs::write(
         work.0.join("delivery.json"),
         serde_json::to_vec_pretty(&manifest)?,
