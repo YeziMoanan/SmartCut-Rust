@@ -48,6 +48,8 @@ public partial class MainWindow : Window
     private MediaPlayer? _analysisPreviewPlayer;
     private int _analysisPreviewGeneration;
     private string? _jobId;
+    private ulong _planRevision;
+    private readonly string _sessionFile = Guid.NewGuid().ToString("N");
     private string? _stateDirectory;
     private string? _databasePath;
     private string? _storageError;
@@ -70,6 +72,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = this;
         InitializeSuggestions();
+        InitializeQueue();
         UpdateTranscriptionControls();
         _previewTimer.Tick += (_, _) => UpdatePreviewTime();
     }
@@ -89,6 +92,14 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (QueueSheet.IsWorking)
+        {
+            e.Cancel = true;
+            SetStatus("队列仍在处理，请在导出队列中查看或取消剩余任务。");
+            QueueSheet.Visibility = Visibility.Visible;
+            return;
+        }
+
         if (_allowClose)
         {
             _isClosing = true;
@@ -100,6 +111,16 @@ public partial class MainWindow : Window
         if (_closePending)
         {
             e.Cancel = true;
+            return;
+        }
+
+        if (_calculatingCandidate is not null)
+        {
+            e.Cancel = true;
+            _closePending = true;
+            await StopCandidateAsync();
+            _closePending = false;
+            Close();
             return;
         }
 
@@ -409,6 +430,8 @@ public partial class MainWindow : Window
             _sourcePath = sourcePath;
             _durationSeconds = durationSeconds;
             _jobId = null;
+            _planRevision = 0;
+            RestoreManualLocks([]);
             HeaderProjectName.Text = Path.GetFileName(path);
             SidebarMediaName.Text = Path.GetFileName(path);
             SidebarMediaMeta.Text = FormatDuration(_durationSeconds);
@@ -1380,19 +1403,20 @@ public partial class MainWindow : Window
             {
                 CommitGridEdits();
                 planPath = await WritePlanFileAsync(outputPath, srtPath);
-                var save = await RunCliAsync(WithToolPaths(["save-plan", "--plan", planPath, "--json"]), cancellationToken);
+                var save = await RunCliAsync(WithToolPaths(["save-plan", "--plan", planPath, "--expected-revision", _planRevision.ToString(System.Globalization.CultureInfo.InvariantCulture), "--json"]), cancellationToken);
                 using var saveDoc = ParseLastJson(save);
                 if (save.ExitCode != 0 || saveDoc is null || !ReadOk(saveDoc.RootElement))
                 {
                     ShowCliFailure("无法保存剪辑计划", save, saveDoc);
                     return;
                 }
+                _planRevision = saveDoc.RootElement.GetProperty("plan").GetProperty("revision").GetUInt64();
                 _jobId = FindString(saveDoc.RootElement, "jobId", "job_id", "id") ?? _jobId;
                 planPath = await WritePlanFileAsync(outputPath, srtPath);
 
                 ExportStatusText.Text = "正在导出视频和字幕…";
                 export = await RunCliAsync(
-                    WithToolPaths(["export", "--plan", planPath, "--json"]),
+                    WithToolPaths(["export", "--plan", planPath, "--expected-revision", _planRevision.ToString(System.Globalization.CultureInfo.InvariantCulture), "--json"]),
                     cancellationToken,
                     HandleProgressLine);
             }
@@ -1582,6 +1606,8 @@ public partial class MainWindow : Window
             }
             await StopTranscriptionAsync();
             _jobId = plan.JobId ?? job.Id;
+            _planRevision = plan.Revision;
+            RestoreManualLocks(plan.Locked ?? []);
             ClearSoundEvidence();
             ClearTranscript("正在查找此任务的转写证据…");
             var missingAnalysisTrack = plan.AnalysisAudioStreamIndex is { } savedAnalysisIndex
@@ -1666,15 +1692,8 @@ public partial class MainWindow : Window
         _mediaOpened = true;
         _mediaFailed = false;
         PreviewPosterOverlay.Visibility = Visibility.Collapsed;
-        if (PreviewElement.NaturalDuration.HasTimeSpan)
-        {
-            var mediaDuration = PreviewElement.NaturalDuration.TimeSpan.TotalSeconds;
-            if (mediaDuration > 0)
-            {
-                _durationSeconds = mediaDuration;
-                SeekSlider.Maximum = mediaDuration;
-            }
-        }
+        // Editing and evidence share the ffprobe source clock, including delayed/multiple streams.
+        SeekSlider.Maximum = Math.Max(1, _durationSeconds);
         UpdatePreviewTime();
         SetStatus("素材预览已就绪");
     }
@@ -1717,13 +1736,17 @@ public partial class MainWindow : Window
             SortSubtitles();
             var planPath = await WritePlanFileAsync(OutputPathBox.Text, Path.ChangeExtension(OutputPathBox.Text, ".srt"));
             cancellationToken.ThrowIfCancellationRequested();
-            var result = await RunCliAsync(WithToolPaths(["save-plan", "--plan", planPath, "--json"]), cancellationToken);
+            var result = await RunCliAsync(WithToolPaths(["save-plan", "--plan", planPath, "--expected-revision", _planRevision.ToString(System.Globalization.CultureInfo.InvariantCulture), "--json"]), cancellationToken);
             using var document = ParseLastJson(result);
             if (result.ExitCode == 0 && document is not null && ReadOk(document.RootElement))
             {
+                _planRevision = document.RootElement.GetProperty("plan").GetProperty("revision").GetUInt64();
                 _jobId = FindString(document.RootElement, "jobId", "job_id", "id") ?? _jobId;
                 return true;
             }
+            var failure = document is null ? null : FindObject(document.RootElement, "error");
+            if (failure is { } reason)
+                SetStatus((FindString(reason, "message") ?? "计划尚未保存") + (FindString(reason, "code") == "revision_conflict" ? "。可在最近任务重新打开最新修订。" : ""));
             return false;
         }
         catch (Exception ex)
@@ -1742,11 +1765,11 @@ public partial class MainWindow : Window
     private async Task<string> WritePlanFileAsync(string outputPath, string srtPath)
     {
         if (string.IsNullOrWhiteSpace(_sourcePath)) throw new InvalidOperationException("尚未选择素材。");
-        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SmartCut", "staging");
+        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SmartCut-Rust", "staging");
         Directory.CreateDirectory(directory);
         var id = string.IsNullOrWhiteSpace(_jobId) ? Guid.NewGuid().ToString("N") : _jobId;
         _jobId = id;
-        var path = Path.Combine(directory, $"plan-{id}.json");
+        var path = Path.Combine(directory, $"plan-{_sessionFile}.json");
         var plan = new PlanDto(
             SchemaVersion: 3,
             JobId: id,
@@ -1763,7 +1786,8 @@ public partial class MainWindow : Window
                 .Select(subtitle => new SubtitleDto(subtitle.StartSeconds, subtitle.EndSeconds, subtitle.Text)).ToArray(),
             OutputAudioStreamIndices: AudioTracks.Where(track => track.IsSelected)
                 .Select(track => track.StreamIndex).ToArray(),
-            AnalysisAudioStreamIndex: AudioTracks.FirstOrDefault(track => track.IsAnalysisSelected)?.StreamIndex);
+            AnalysisAudioStreamIndex: AudioTracks.FirstOrDefault(track => track.IsAnalysisSelected)?.StreamIndex,
+            Locked: _manualLocks);
 
         var tempPath = path + ".tmp";
         await File.WriteAllTextAsync(tempPath, JsonSerializer.Serialize(plan, JsonOptions));
@@ -2337,7 +2361,9 @@ public partial class MainWindow : Window
         IReadOnlyList<KeepDto> Keep,
         IReadOnlyList<SubtitleDto> Subtitles,
         IReadOnlyList<uint>? OutputAudioStreamIndices,
-        uint? AnalysisAudioStreamIndex = null);
+        uint? AnalysisAudioStreamIndex = null,
+        IReadOnlyList<KeepDto>? Locked = null,
+        ulong Revision = 0);
     private sealed record KeepDto(double StartSeconds, double EndSeconds);
     private sealed record SubtitleDto(double StartSeconds, double EndSeconds, string Text);
     private sealed record ExportWarning(

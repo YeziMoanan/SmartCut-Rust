@@ -1,7 +1,12 @@
 mod ai;
+mod cache;
+mod captions;
+mod delivery;
+mod ipc;
 mod media;
 mod model;
 mod planner;
+mod queue;
 mod sound;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -26,6 +31,8 @@ pub(crate) struct PlanFile {
     pub(crate) output_path: Option<PathBuf>,
     pub(crate) srt_path: Option<PathBuf>,
     pub(crate) keep: Vec<SecondsRange>,
+    #[serde(default)]
+    pub(crate) locked: Vec<SecondsRange>,
     #[serde(default)]
     pub(crate) output_audio_stream_indices: Option<Vec<u32>>,
     #[serde(default)]
@@ -53,11 +60,13 @@ pub(crate) struct SecondsCue {
 struct CliPlan {
     schema_version: u32,
     job_id: String,
+    revision: u64,
     source_path: String,
     duration_seconds: f64,
     output_path: Option<String>,
     srt_path: Option<String>,
     keep: Vec<SecondsRangeOut>,
+    locked: Vec<SecondsRangeOut>,
     output_audio_stream_indices: Option<Vec<u32>>,
     analysis_audio_stream_index: Option<u32>,
     subtitles: Vec<SecondsCueOut>,
@@ -80,15 +89,16 @@ struct SecondsCueOut {
 
 fn main() {
     if let Err(error) = run() {
-        println!(
-            "{}",
-            serde_json::json!({
-                "ok": false,
-                "error": { "code": error_code(&error), "message": format!("{error:#}") }
-            })
-        );
+        print_failure(&error);
         std::process::exit(2);
     }
+}
+
+fn print_failure(error: &anyhow::Error) {
+    println!(
+        "{}",
+        serde_json::json!({"ok":false,"error":{"code":error_code(error),"message":format!("{error:#}")}})
+    );
 }
 
 fn run() -> Result<()> {
@@ -99,25 +109,45 @@ fn run() -> Result<()> {
     };
     args.remove(0);
     let options = parse_options(args)?;
-    match command.as_str() {
+    if command == "pipe" {
+        return ipc::serve(&options);
+    }
+    dispatch(&command, &options)
+}
+
+fn dispatch(command: &str, options: &BTreeMap<String, String>) -> Result<()> {
+    match command {
         "--help" | "-h" | "help" => print_help(),
-        "diagnostics" => media::diagnostics(&options)?,
-        "probe" => media::probe_command(&options)?,
-        "thumbnail" => media::thumbnail_command(&options)?,
-        "audio-preview" => media::audio_preview_command(&options)?,
-        "analyze-audio" => sound::analyze(&options)?,
-        "set-asr-config" => ai::configure_asr(&options)?,
+        "subtitle-bundle" => captions::bundle(options)?,
+        "delivery" => delivery::command(options)?,
+        "cache" => cache::command(options)?,
+        "diagnostics" => media::diagnostics(options)?,
+        "probe" => media::probe_command(options)?,
+        "thumbnail" => media::thumbnail_command(options)?,
+        "audio-preview" => media::audio_preview_command(options)?,
+        "analyze-audio" => sound::analyze(options)?,
+        "set-asr-config" => ai::configure_asr(options)?,
         "get-asr-config" => ai::get_asr_config()?,
-        "inspect-asr-model" => model::inspect(&options)?,
-        "suggest-plan" => planner::propose(&options)?,
-        "transcribe" => ai::transcribe_command(&options)?,
+        "inspect-asr-model" => model::inspect(options)?,
+        "suggest-plan" => planner::propose(options)?,
+        "transcribe" => ai::transcribe_command(options)?,
         "clear-thumbnails" => media::clear_thumbnails_command()?,
-        "save-plan" => save_plan(&options)?,
+        "save-plan" => save_plan(options)?,
         "list-jobs" => list_jobs()?,
-        "load-plan" => load_plan(&options)?,
-        "set-cache" => set_cache(&options)?,
-        "set-tools" => set_tools(&options)?,
-        "export" => media::export(&options, parse_plan_file, store)?,
+        "queue" => queue::command(options)?,
+        "load-plan" => load_plan(options)?,
+        "events-after" => {
+            let seq = options
+                .get("sequence")
+                .map(|v| v.parse())
+                .transpose()?
+                .unwrap_or(0);
+            let events = store()?.events_after(option(options, "id")?, seq)?;
+            println!("{}", serde_json::json!({"ok":true,"events":events}));
+        }
+        "set-cache" => set_cache(options)?,
+        "set-tools" => set_tools(options)?,
+        "export" => media::export(options, parse_plan_file, store)?,
         other => bail!("未知命令: {other}。运行 smartcut-cli --help 查看用法。"),
     }
     Ok(())
@@ -146,7 +176,13 @@ fn print_help() {
         env!("CARGO_PKG_VERSION")
     );
     println!("         smartcut-cli set-cache [--directory PATH | --default] [--json]");
+    println!(
+        "         smartcut-cli subtitle-bundle --plan FILE --directory NEW_DIR [--font-size 48]"
+    );
     println!("         smartcut-cli clear-thumbnails [--json]");
+    println!(
+        "         smartcut-cli queue --action list|add|add-source|run|cancel|retry|up|down [--plan FILE] [--input VIDEO --output FILE] [--id ID]"
+    );
     println!(
         "         audio-preview 最长 5000 ms，只输出临时 PCM WAV；使用 --json 返回试听文件位置。"
     );
@@ -182,7 +218,12 @@ pub(crate) fn option<'a>(options: &'a BTreeMap<String, String>, key: &str) -> Re
 
 fn error_code(error: &anyhow::Error) -> &'static str {
     let message = format!("{error:#}").to_ascii_lowercase();
-    if message.contains("任务已取消") {
+    if error
+        .downcast_ref::<smartcut_store::StoreError>()
+        .is_some_and(|e| matches!(e, smartcut_store::StoreError::Conflict { .. }))
+    {
+        "revision_conflict"
+    } else if message.contains("任务已取消") {
         "cancelled"
     } else if message.contains("找不到 ffmpeg")
         || message.contains("找不到 ffprobe")
@@ -278,6 +319,16 @@ fn to_core_plan(request: &PlanFile) -> Result<EditPlan> {
         source_duration_ticks: seconds_to_ticks(request.duration_seconds)?,
         revision: 1,
         keep,
+        locked: request
+            .locked
+            .iter()
+            .map(|r| {
+                Ok(TimeRange::new(
+                    seconds_to_ticks(r.start_seconds)?,
+                    seconds_to_ticks(r.end_seconds)?,
+                ))
+            })
+            .collect::<Result<_>>()?,
         output_audio_stream_indices: request.output_audio_stream_indices.clone(),
         analysis_audio_stream_index: request.analysis_audio_stream_index,
         subtitles,
@@ -307,6 +358,7 @@ fn from_core_plan(plan: &EditPlan, output: Option<PathBuf>, srt: Option<PathBuf>
     CliPlan {
         schema_version: plan.schema_version,
         job_id: plan.job_id.clone(),
+        revision: plan.revision,
         source_path: plan.source_path.clone(),
         duration_seconds: plan.time_base.ticks_to_seconds(plan.source_duration_ticks),
         output_path: output
@@ -317,6 +369,14 @@ fn from_core_plan(plan: &EditPlan, output: Option<PathBuf>, srt: Option<PathBuf>
             .or_else(|| plan.srt_path.clone()),
         keep: plan
             .keep
+            .iter()
+            .map(|r| SecondsRangeOut {
+                start_seconds: plan.time_base.ticks_to_seconds(r.start),
+                end_seconds: plan.time_base.ticks_to_seconds(r.end),
+            })
+            .collect(),
+        locked: plan
+            .locked
             .iter()
             .map(|r| SecondsRangeOut {
                 start_seconds: plan.time_base.ticks_to_seconds(r.start),
@@ -348,7 +408,13 @@ fn new_job_id() -> String {
 fn save_plan(options: &BTreeMap<String, String>) -> Result<()> {
     let path = PathBuf::from(option(options, "plan")?);
     let (request, plan) = parse_plan_file(&path)?;
-    store()?.save_draft(&plan).context("无法保存任务草稿")?;
+    let expected = options
+        .get("expected-revision")
+        .map(|v| v.parse::<u64>())
+        .transpose()?;
+    let plan = store()?
+        .save_revision(&plan, expected)
+        .context("无法保存任务草稿")?;
     let plan_json = from_core_plan(&plan, request.output_path, request.srt_path);
     println!(
         "{}",
@@ -365,10 +431,14 @@ fn list_jobs() -> Result<()> {
 
 fn load_plan(options: &BTreeMap<String, String>) -> Result<()> {
     let id = option(options, "id")?;
-    let plan = store()?
-        .load_plan(id)
-        .context("读取任务计划失败")?
-        .context("未找到该任务")?;
+    let db = store()?;
+    let plan = if let Some(revision) = options.get("revision") {
+        db.plan_revision(id, revision.parse()?)
+    } else {
+        db.load_plan(id)
+    }
+    .context("读取任务计划失败")?
+    .context("未找到该任务")?;
     println!(
         "{}",
         serde_json::json!({ "ok": true, "plan": from_core_plan(&plan, None, None) })

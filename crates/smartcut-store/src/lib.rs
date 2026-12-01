@@ -1,5 +1,8 @@
 //! SQLite persistence for plans, job summaries, artifacts, transcripts, and local settings.
 
+mod backup;
+pub mod queue;
+
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use smartcut_core::EditPlan;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -22,6 +25,8 @@ pub enum StoreError {
     UnsupportedSchema(i64),
     #[error("job ID {0} does not exist")]
     UnknownJob(String),
+    #[error("剪辑计划版本冲突：期望 {expected}，当前 {actual}")]
+    Conflict { expected: u64, actual: u64 },
     #[error("invalid job status {0}")]
     InvalidStatus(String),
     #[error("invalid artifact metadata: {0}")]
@@ -139,16 +144,49 @@ impl Store {
             connection.pragma_update(None, "journal_mode", "WAL")?;
         }
         let mut store = Self { connection };
+        if path != Path::new(":memory:") {
+            store.backup_before_upgrade(path)?;
+        }
         store.migrate()?;
         Ok(store)
     }
 
     /// Save a draft and its current plan payload in one SQLite transaction.
     pub fn save_draft(&mut self, plan: &EditPlan) -> Result<(), StoreError> {
-        plan.validate()?;
-        let payload = serde_json::to_string(plan)?;
+        self.save_revision(plan, None).map(|_| ())
+    }
+
+    pub fn save_revision(
+        &mut self,
+        candidate: &EditPlan,
+        expected: Option<u64>,
+    ) -> Result<EditPlan, StoreError> {
+        candidate.validate()?;
         let now = unix_time_seconds();
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous: Option<String> = transaction
+            .query_row(
+                "SELECT payload_json FROM plans WHERE job_id=?1",
+                [&candidate.job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let prior: Option<EditPlan> = previous.as_deref().map(serde_json::from_str).transpose()?;
+        let actual = prior.as_ref().map_or(0, |p| p.revision);
+        if let Some(expected) = expected
+            && expected != actual
+        {
+            return Err(StoreError::Conflict { expected, actual });
+        }
+        let mut plan = candidate.clone();
+        plan.revision = actual;
+        if prior.as_ref() == Some(&plan) {
+            return Ok(plan);
+        }
+        plan.revision = actual + 1;
+        let payload = serde_json::to_string(&plan)?;
         transaction.execute(
             "INSERT INTO jobs (job_id, source_path, status, revision, created_at, updated_at)
              VALUES (?1, ?2, 'draft', ?3, ?4, ?4)
@@ -176,7 +214,27 @@ impl Store {
             ],
         )?;
         transaction.commit()?;
-        Ok(())
+        Ok(plan)
+    }
+
+    pub fn plan_revision(&self, id: &str, revision: u64) -> Result<Option<EditPlan>, StoreError> {
+        let payload: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT payload FROM plan_history WHERE id=?1 AND revision=?2",
+                params![id, revision],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(payload.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    pub fn events_after(&self, id: &str, seq: u64) -> Result<Vec<(u64, String, u64)>, StoreError> {
+        let mut q=self.connection.prepare("SELECT seq,status,revision FROM job_events WHERE id=?1 AND seq>?2 ORDER BY seq LIMIT 500")?;
+        Ok(
+            q.query_map(params![id, seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?,
+        )
     }
 
     pub fn list_jobs(&self) -> Result<Vec<JobSummary>, StoreError> {
@@ -370,7 +428,24 @@ impl Store {
 
         let payload = serde_json::to_string(plan)?;
         let now = unix_time_seconds();
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<(u64, String)> = transaction
+            .query_row(
+                "SELECT revision,payload_json FROM plans WHERE job_id=?1",
+                [&plan.job_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((actual, saved)) = current
+            && (actual != plan.revision || serde_json::from_str::<EditPlan>(&saved)? != *plan)
+        {
+            return Err(StoreError::Conflict {
+                expected: plan.revision,
+                actual,
+            });
+        }
         transaction.execute(
             "INSERT INTO jobs (job_id, source_path, status, revision, created_at, updated_at)
              VALUES (?1, ?2, 'draft', ?3, ?4, ?4)
@@ -430,7 +505,12 @@ impl Store {
             .map_err(StoreError::from)
     }
 
-    pub fn set_job_status(&mut self, job_id: &str, status: &str) -> Result<(), StoreError> {
+    pub fn set_job_status(
+        &mut self,
+        job_id: &str,
+        revision: u64,
+        status: &str,
+    ) -> Result<(), StoreError> {
         const ALLOWED: &[&str] = &[
             "draft",
             "queued",
@@ -445,10 +525,16 @@ impl Store {
             return Err(StoreError::InvalidStatus(status.to_owned()));
         }
         let changed = self.connection.execute(
-            "UPDATE jobs SET status = ?2, updated_at = ?3 WHERE job_id = ?1",
-            params![job_id, status, unix_time_seconds()],
+            "UPDATE jobs SET status = ?2, updated_at = ?3 WHERE job_id = ?1 AND revision=?4",
+            params![job_id, status, unix_time_seconds(), revision],
         )?;
         if changed == 0 {
+            if let Some(plan) = self.load_plan(job_id)? {
+                return Err(StoreError::Conflict {
+                    expected: revision,
+                    actual: plan.revision,
+                });
+            }
             return Err(StoreError::UnknownJob(job_id.to_owned()));
         }
         Ok(())
@@ -551,10 +637,46 @@ impl Store {
             )?;
             transaction.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                params![SCHEMA_VERSION, unix_time_seconds()],
+                params![2, unix_time_seconds()],
             )?;
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.pragma_update(None, "user_version", 2)?;
             transaction.commit()?;
+            current = 2;
+        }
+        if current == 2 {
+            let transaction = self.connection.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE export_queue(
+                id TEXT PRIMARY KEY, position INTEGER NOT NULL, source TEXT NOT NULL,
+                output TEXT NOT NULL, payload TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued', detail TEXT NOT NULL DEFAULT '');
+                CREATE INDEX export_queue_status ON export_queue(status,position);",
+            )?;
+            transaction.execute(
+                "INSERT INTO schema_migrations VALUES(3,?1)",
+                [unix_time_seconds()],
+            )?;
+            transaction.pragma_update(None, "user_version", 3)?;
+            transaction.commit()?;
+            current = 3;
+        }
+        if current == 3 {
+            let tx = self.connection.transaction()?;
+            tx.execute_batch("CREATE TABLE plan_history(id TEXT NOT NULL,revision INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(id,revision));
+                INSERT INTO plan_history SELECT job_id,revision,payload_json FROM plans;
+                CREATE TRIGGER log_plan_insert AFTER INSERT ON plans BEGIN INSERT INTO plan_history SELECT NEW.job_id,NEW.revision,NEW.payload_json WHERE NOT EXISTS(SELECT 1 FROM plan_history WHERE id=NEW.job_id AND revision=NEW.revision); END;
+                CREATE TRIGGER log_plan_update AFTER UPDATE ON plans BEGIN INSERT INTO plan_history SELECT NEW.job_id,NEW.revision,NEW.payload_json WHERE NOT EXISTS(SELECT 1 FROM plan_history WHERE id=NEW.job_id AND revision=NEW.revision); END;
+                CREATE TABLE job_events(id TEXT NOT NULL,seq INTEGER NOT NULL,status TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(id,seq));
+                INSERT INTO job_events SELECT job_id,1,status,revision FROM jobs;
+                CREATE TRIGGER job_created AFTER INSERT ON jobs BEGIN INSERT INTO job_events VALUES(NEW.job_id,1,NEW.status,NEW.revision); END;
+                CREATE TRIGGER job_changed AFTER UPDATE ON jobs WHEN NEW.status!=OLD.status OR NEW.revision!=OLD.revision BEGIN
+                INSERT INTO job_events SELECT NEW.job_id,COALESCE(MAX(seq),0)+1,NEW.status,NEW.revision FROM job_events WHERE id=NEW.job_id; END;")?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES(4,?1)",
+                [unix_time_seconds()],
+            )?;
+            tx.pragma_update(None, "user_version", 4)?;
+            tx.commit()?;
         }
         Ok(())
     }
@@ -780,6 +902,7 @@ mod tests {
             time_base: TimeBase::MILLISECONDS,
             source_duration_ticks: 5_000,
             revision: 2,
+            locked: vec![],
             keep: vec![TimeRange::new(0, 5_000)],
             output_audio_stream_indices: None,
             analysis_audio_stream_index: None,
@@ -827,12 +950,42 @@ mod tests {
     #[test]
     fn saves_and_restores_a_plan_and_jobs() {
         let mut store = Store::open(":memory:").unwrap();
-        store.save_draft(&plan("job-a")).unwrap();
-        assert_eq!(store.load_plan("job-a").unwrap(), Some(plan("job-a")));
+        let saved = store.save_revision(&plan("job-a"), Some(0)).unwrap();
+        assert_eq!(store.load_plan("job-a").unwrap(), Some(saved));
         let jobs = store.list_jobs().unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].status, "draft");
-        assert_eq!(jobs[0].revision, 2);
+        assert_eq!(jobs[0].revision, 1);
+    }
+
+    #[test]
+    fn stale_writer_cannot_replace_a_revision_or_publish_an_old_render() {
+        let mut db = Store::open(":memory:").unwrap();
+        let first = db.save_revision(&plan("shared"), Some(0)).unwrap();
+        assert_eq!(db.save_revision(&first, Some(1)).unwrap(), first);
+        let mut changed = first.clone();
+        changed.keep = vec![TimeRange::new(0, 2_000)];
+        let second = db.save_revision(&changed, Some(1)).unwrap();
+        assert_eq!(second.revision, 2);
+        assert!(matches!(
+            db.save_revision(&first, Some(1)),
+            Err(StoreError::Conflict { actual: 2, .. })
+        ));
+        assert!(matches!(
+            db.complete_export(&first, export_artifacts(true, true), "completed"),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            db.set_job_status("shared", 1, "failed"),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert_eq!(db.plan_revision("shared", 1).unwrap(), Some(first));
+        assert_eq!(
+            db.events_after("shared", 1).unwrap(),
+            vec![(2, "draft".into(), 2)]
+        );
+        assert_eq!(db.load_plan("shared").unwrap(), Some(second));
+        assert!(db.list_artifacts("shared").unwrap().is_empty());
     }
 
     #[test]
@@ -987,7 +1140,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(migration_count, 2);
+        assert_eq!(migration_count, 4);
     }
 
     #[test]
