@@ -1,5 +1,7 @@
 mod ai;
 mod media;
+mod model;
+mod planner;
 mod sound;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -106,6 +108,8 @@ fn run() -> Result<()> {
         "analyze-audio" => sound::analyze(&options)?,
         "set-asr-config" => ai::configure_asr(&options)?,
         "get-asr-config" => ai::get_asr_config()?,
+        "inspect-asr-model" => model::inspect(&options)?,
+        "suggest-plan" => planner::propose(&options)?,
         "transcribe" => ai::transcribe_command(&options)?,
         "clear-thumbnails" => media::clear_thumbnails_command()?,
         "save-plan" => save_plan(&options)?,
@@ -130,6 +134,8 @@ fn print_help() {
          smartcut-cli analyze-audio --input FILE --stream-index N [--threshold-db -45] [--minimum-ms 500] [--json]\n\
          smartcut-cli set-asr-config --model-dir PATH --python PATH [--json]\n\
          smartcut-cli get-asr-config [--json]\n\
+         smartcut-cli inspect-asr-model --model-dir PATH [--json]\n\
+         smartcut-cli suggest-plan --request FILE [--json]\n\
          smartcut-cli transcribe --input FILE --stream-index N [--model-dir PATH] [--python PATH] [--language CODE|auto] [--cache-only] [--json]\n\
          smartcut-cli save-plan --plan FILE [--json]\n\
          smartcut-cli list-jobs [--json]\n\

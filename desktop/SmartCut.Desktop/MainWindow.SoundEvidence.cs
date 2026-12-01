@@ -112,13 +112,13 @@ public partial class MainWindow
             var start = item.GetProperty("startMs").GetInt64();
             var end = item.GetProperty("endMs").GetInt64();
             if (start < previous || end <= start || end > duration) throw new InvalidDataException("声音区间超出素材或顺序错误。");
-            var label = item.GetProperty("kind").GetString() switch
+            var quiet = item.GetProperty("kind").GetString() switch
             {
-                "silence" => "低音量",
-                "activity" => "有声音",
+                "silence" => true,
+                "activity" => false,
                 _ => throw new InvalidDataException("未知声音区间类型。"),
             };
-            spans[index++] = new SoundInterval(start, end, label);
+            spans[index++] = new SoundInterval(start, end, quiet);
             previous = end;
         }
         return spans;
@@ -153,8 +153,9 @@ public partial class MainWindow
         await PreviewAudioTrackAsync(track, span.StartMs, Math.Min(5000, span.EndMs - span.StartMs));
     }
 
-    private sealed record SoundInterval(long StartMs, long EndMs, string Label)
+    private sealed record SoundInterval(long StartMs, long EndMs, bool IsQuiet)
     {
+        public string Label => IsQuiet ? "低音量" : "有声音";
         public double StartSeconds => StartMs / 1000d;
         public double EndSeconds => EndMs / 1000d;
     }

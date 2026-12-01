@@ -4,10 +4,10 @@ using System.ComponentModel;
 
 namespace SmartCut.Desktop.Models;
 
-public sealed class SubtitleCollection : ObservableCollection<SubtitleDraft>
+public sealed class EditableRows<T> : ObservableCollection<T>
 {
-    // A long transcription can insert thousands of subtitles. Refresh the grid once per import.
-    public void ReplaceAll(IReadOnlyCollection<SubtitleDraft> sortedRows)
+    // A transcript import or candidate application may replace thousands of rows. Refresh once.
+    public void ReplaceAll(IReadOnlyCollection<T> sortedRows)
     {
         CheckReentrancy();
         Items.Clear();

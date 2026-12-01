@@ -12,9 +12,11 @@
 | audio-preview --input FILE --stream-index N --start-ms N [--duration-ms N] --json [--ffmpeg PATH] [--ffprobe PATH] | 按 ffprobe 全局流索引提取短试听；时长限 1–5000 毫秒，输出 48 kHz、双声道、16 位 PCM WAV 到系统临时目录。取消通过 stdin 的 `cancel` 命令发送 |
 | `set-asr-config --model-dir PATH --python PATH --json` 或 `set-asr-config --default --json` | 将本地模型目录和解释器保存到 SQLite，或清空这两项设置 |
 | `get-asr-config --json` | 返回 `asrConfig.modelDirectory`、`asrConfig.pythonPath`，未配置的值为 `null` |
+| `inspect-asr-model --model-dir PATH --json` | 仅检查显式目录的离线 ASR 文件名和大小，返回逐文件状态、已找到的必需文件字节数和固定 large-v3 下载参考；不加载模型或下载文件。[字段与示例](模型检查.md#命令行) |
 | `transcribe --input FILE --stream-index N [--job-id ID] [--model-dir PATH] [--python PATH] [--language CODE] [--cache-only] [--ffmpeg PATH] [--ffprobe PATH] --json` | 转写一个全局音频流。可关联已存在的任务，返回词级转写 JSON 路径或复用缓存 |
 | set-cache --directory PATH --json；set-cache --default --json | 保存自定义缩略图目录，或恢复默认目录。自定义目录必须已存在 |
 | clear-thumbnails --json | 只清理当前缓存目录顶层文件名符合 64 位十六进制缓存键的 JPG 文件，并返回删除数与释放字节数 |
+| `suggest-plan --request FILE --json` | 根据句段、明确允许省略的低音量区间及人工保护返回口播候选，不写入剪辑计划 |
 | save-plan --plan FILE --json | 验证并保存任务草稿 |
 | list-jobs --json | 返回最近任务 |
 | load-plan --id JOB_ID --json | 返回可恢复的剪辑计划 |
@@ -51,6 +53,18 @@ $asrPython = (Resolve-Path '.\.venv-asr\Scripts\python.exe').Path
 `diagnostics` 的 `capabilities.ai` 列出引擎、设备、计算类型、模型目录和 Python 路径，`transcription` 表示已实现此功能。实际依赖和权重在执行识别时加载。
 
 `diagnostics.storage.transcriptCacheDirectory` 指向当前数据库父目录下的 `cache/transcripts`，`transcriptCacheBytes` 单列该目录占用，`implementedEvidenceKinds` 含 `transcript`。旧字段 `cacheDirectory`、`cacheBytes`、`implementedKinds` 仍描述缩略图。变更缩略图目录或执行 `clear-thumbnails` 不影响转写缓存。
+
+## 口播建议请求
+
+`suggest-plan --request FILE --json` 读取最多 32 MiB 的 UTF-8 JSON。请求中的源时长和区间均用整数毫秒，单个区间为左闭右开 `{startMs,endMs}`。必须提供非空 `speech` 及 15 至 100 的整数 `targetPercent`；可选 `quiet` 和 `locked` 省略时等同于空数组。传入 `quiet` 即表示允许算法排除其中未受保护的低音量时间。各类区间最多 200,000 项。
+
+~~~json
+{"durationMs":10000,"targetPercent":15,
+ "speech":[{"startMs":1000,"endMs":2000},{"startMs":3000,"endMs":4000},{"startMs":6000,"endMs":7000}],
+ "quiet":[{"startMs":4000,"endMs":6000}],"locked":[{"startMs":6000,"endMs":7000}]}
+~~~
+
+成功响应中 `suggestion.keep` 为按源时间排序、合并相邻片段后的候选区间。摘要含 `sourceMs`、`effectiveMs`、`targetPercent`、`targetMs`、`actualMs`、`protectedMs` 和可向用户显示的 `reason`。上例目标分母为 8000 ms、目标为 1200 ms，但因首句、未知内容和人工保护已占 7000 ms，结果保留 7000 ms。命令只计算候选，桌面点击应用后才写入草稿。
 
 ## 剪辑计划 schema 3
 

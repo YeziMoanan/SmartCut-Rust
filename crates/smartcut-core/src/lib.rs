@@ -1,5 +1,7 @@
 //! Shared, deterministic edit-plan and timeline types.
 
+pub mod suggestion;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;

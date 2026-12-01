@@ -22,10 +22,12 @@ public partial class MainWindow
     private void UpdateTranscriptionControls()
     {
         UpdateSoundControls();
+        UpdateCandidateControls();
         if (TranscriptsGrid is null) return;
         var idle = _editorEnabled && !_isClosing && !_closePending && !_restoringPlan
                    && _transcriptionCancellation is null && !_savingAsrConfig;
         AsrModelPathBox.IsEnabled = AsrPythonPathBox.IsEnabled = idle;
+        InspectAsrModelButton.IsEnabled = idle && _modelInspection is null;
         ChooseAsrModelButton.IsEnabled = ChooseAsrPythonButton.IsEnabled = SaveAsrConfigButton.IsEnabled = idle;
         TranscribeButton.IsEnabled = idle && _soundCancellation is null && AudioTracks.Any(t => t.IsAnalysisSelected)
                                      && !string.IsNullOrWhiteSpace(AsrModelPathBox.Text);
@@ -46,6 +48,7 @@ public partial class MainWindow
     private void AsrConfig_TextChanged(object sender, TextChangedEventArgs e)
     {
         _asrConfigRevision++;
+        if (ReferenceEquals(sender, AsrModelPathBox)) InvalidateModelInspection();
         if (TranscriptsGrid is not null) ClearTranscript("选择分析轨后可使用当前设置转写。");
     }
 

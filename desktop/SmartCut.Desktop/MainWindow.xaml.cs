@@ -29,8 +29,8 @@ public partial class MainWindow : Window
         PropertyNameCaseInsensitive = true,
     };
 
-    public ObservableCollection<KeepSegment> Keeps { get; } = [];
-    public SubtitleCollection Subtitles { get; } = [];
+    public EditableRows<KeepSegment> Keeps { get; } = [];
+    public EditableRows<SubtitleDraft> Subtitles { get; } = [];
     public ObservableCollection<AudioTrackDraft> AudioTracks { get; } = [];
 
     private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
@@ -69,6 +69,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         DataContext = this;
+        InitializeSuggestions();
         UpdateTranscriptionControls();
         _previewTimer.Tick += (_, _) => UpdatePreviewTime();
     }
@@ -119,6 +120,17 @@ public partial class MainWindow : Window
                 _closePending = false;
                 Close();
             }
+            return;
+        }
+
+        if (_modelInspectionTask is { IsCompleted: false } modelInspection)
+        {
+            e.Cancel = true;
+            _closePending = true;
+            _modelInspection?.Cancel();
+            await modelInspection;
+            _closePending = false;
+            Close();
             return;
         }
 
