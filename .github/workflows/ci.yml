@@ -42,7 +42,7 @@ jobs:
       - name: Test worker with the standard library
         run: python -m unittest discover -s ai-worker -p "test_*.py" -v
       - name: Install Windows CPU dependencies
-        run: python -m pip install --only-binary=:all: -r ai-worker/requirements.txt
+        run: 'python -m pip install --only-binary=:all: -r ai-worker/requirements.txt'
       - name: Check dependency compatibility
         run: python -m pip check
       - name: Import the ASR runtime
