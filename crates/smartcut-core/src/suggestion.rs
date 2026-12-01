@@ -18,6 +18,8 @@ pub struct Request {
     pub quiet: Vec<Span>,
     #[serde(default)]
     pub locked: Vec<Span>,
+    #[serde(default)]
+    pub game_mode: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,11 +90,12 @@ pub fn suggest_ranked(
         speech,
         quiet,
         locked,
+        game_mode,
     } = request;
     if duration == 0 || duration > i64::MAX as u64 || !(15..=100).contains(&target_percent) {
         return Err("时长或保留比例无效（需要 15–100%）");
     }
-    if speech.is_empty() {
+    if speech.is_empty() && !game_mode {
         return Err("没有可复核的语句，请先转写或手工设置保留段");
     }
     if [speech.len(), quiet.len(), locked.len()]
@@ -138,6 +141,12 @@ pub fn suggest_ranked(
     let known = normalized(groups.iter().map(|(s, _)| *s).chain(quiet).collect(), true);
     let mut protected = gaps(&known, duration); // unclassified frames survive regardless of ratio
     protected.extend_from_slice(&locked);
+    if game_mode && groups.is_empty() {
+        protected.push(Span {
+            start_ms: 0,
+            end_ms: duration.min(1000),
+        });
+    }
     let mut candidates = Vec::new();
     let mut lock_index = 0;
     for (index, (s, rank)) in groups.iter().enumerate() {
@@ -175,7 +184,9 @@ pub fn suggest_ranked(
         actual_ms = next;
         keep.push(s);
     }
-    let reason = if protected_ms > target_ms {
+    let reason = if game_mode && protected_ms > target_ms {
+        "开头、镜头变化、未知内容或人工保护超过目标，已保留这些区间。"
+    } else if protected_ms > target_ms {
         "首句、未判明内容或人工锁定区间超过目标，已优先保留。"
     } else if order.is_some() {
         "按模型优先级选取整句，再按源时间排列；首句、未知区间和人工锁定优先。"
@@ -218,6 +229,7 @@ mod tests {
             ],
             quiet: vec![s(1900, 3100), s(7000, 8000)],
             locked: vec![],
+            game_mode: false,
         }
     }
     #[test]
@@ -269,5 +281,16 @@ mod tests {
         for bad in [&[0, 1, 2, 3, 3][..], &[0, 1], &[0, 1, 2, 3, 5]] {
             assert!(suggest_ranked(sample(55), Some(bad)).is_err());
         }
+    }
+
+    #[test]
+    fn silent_game_protects_visual_event_and_intro() {
+        let mut r = sample(15);
+        r.game_mode = true;
+        r.speech.clear();
+        r.quiet = vec![s(0, 11000)];
+        r.locked = vec![s(6000, 8000)];
+        let result = suggest(r).unwrap();
+        assert_eq!(result.keep, vec![s(0, 1000), s(6000, 8000)]);
     }
 }

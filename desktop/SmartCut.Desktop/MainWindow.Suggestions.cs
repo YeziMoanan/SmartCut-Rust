@@ -17,6 +17,11 @@ public partial class MainWindow
     private bool _replacingKeeps;
     private bool _savingCandidate;
     private TaskCompletionSource? _candidateFinished;
+    private (string Source, long Size, long Modified, long Duration, ReviewScene[] Scenes)? _sceneCache;
+    private sealed record ReviewScene(long TimeMs, long StartMs, long EndMs, int ChangePercent)
+    {
+        public string Label => $"{FormatClock(TimeMs / 1000d)} · 画面变化 {ChangePercent}% · 保护 {StartMs/1000d:F2}–{EndMs/1000d:F2} 秒";
+    }
 
     private async Task StopCandidateAsync()
     {
@@ -34,6 +39,14 @@ public partial class MainWindow
     private void InitializeSuggestions()
     {
         _suggestionInitialized = true;
+        InitializeTerms();
+        CandidateCard.GameMode.Checked += (_, _) => CandidateOptionsChanged();
+        CandidateCard.GameMode.Unchecked += (_, _) => CandidateOptionsChanged();
+        CandidateCard.SceneRows.SelectionChanged += (_, _) =>
+        {
+            if (CandidateCard.SceneRows.SelectedItem is ReviewScene hit)
+                SeekSlider.Value = Math.Clamp(hit.TimeMs / 1000d, 0, SeekSlider.Maximum);
+        };
         CandidateCard.RankingMode.SelectionChanged += (_, _) => ConfigureRanking();
         CandidateCard.RankEndpoint.TextChanged += (_, _) => { CandidateCard.RankKey.Clear(); CandidateOptionsChanged(); };
         CandidateCard.RankModelDir.TextChanged += (_, _) => CandidateOptionsChanged();
@@ -133,6 +146,8 @@ public partial class MainWindow
         _candidate = null;
         CandidateCard.RankReasons.ItemsSource = null;
         CandidateCard.RankReview.Visibility = Visibility.Collapsed;
+        CandidateCard.SceneReview.Visibility = Visibility.Collapsed;
+        CandidateCard.SceneRows.ItemsSource = null;
         CandidateCard.CandidateGrid.ItemsSource = null;
         CandidateCard.CandidateGrid.Visibility = Visibility.Collapsed;
     }
@@ -172,12 +187,15 @@ public partial class MainWindow
         var editorIdle = _editorEnabled && !_isClosing && !_closePending && !_restoringPlan && !_isImporting
                       && _transcriptionCancellation is null && _soundCancellation is null && _activeExportTask is not { IsCompleted: false };
         var idle = editorIdle && !_savingCandidate && _calculatingCandidate is null;
+        UpdateTermsControls(idle);
+        CandidateCard.GameMode.IsEnabled = idle;
         CandidateCard.RankingMode.IsEnabled = CandidateCard.RankingSettings.IsEnabled = idle;
         CandidateCard.CancelCandidateButton.Visibility = _calculatingCandidate is null ? Visibility.Collapsed : Visibility.Visible;
         CandidateCard.CandidatePercentLabel.Text = $"{CandidateCard.CandidatePercent.Value:F0}%";
         CandidateCard.CandidatePercent.IsEnabled = CandidateCard.ProtectSelectedKeeps.IsEnabled = idle;
         CandidateCard.AllowQuietCuts.IsEnabled = idle && (context.Sound is { Length: > 0 } || CandidateCard.AllowQuietCuts.IsChecked == true);
-        CandidateCard.PreviewCandidateButton.IsEnabled = idle && context.Speech is { Length: > 0 } &&
+        CandidateCard.PreviewCandidateButton.IsEnabled = idle && context.Source is not null &&
+            (context.Speech is { Length: > 0 } || (CandidateCard.GameMode.IsChecked == true && RankProvider == "rule")) &&
             (CandidateCard.ProtectSelectedKeeps.IsChecked != true || KeepGrid.SelectedItems.Count > 0) &&
             (CandidateCard.AllowQuietCuts.IsChecked != true || context.Sound is { Length: > 0 });
         CandidateCard.ApplyCandidateButton.IsEnabled = idle && _candidate is not null;
@@ -191,7 +209,9 @@ public partial class MainWindow
         if (!CandidateCard.PreviewCandidateButton.IsEnabled) return;
         CommitGridEdits();
         UpdateCandidateControls();
-        if (!CandidateCard.PreviewCandidateButton.IsEnabled || _candidateInputs?.Speech is not { } speech) return;
+        if (!CandidateCard.PreviewCandidateButton.IsEnabled || _candidateInputs?.Source is not { } source) return;
+        var speech = _candidateInputs.Speech ?? [];
+        var gameMode = CandidateCard.GameMode.IsChecked == true;
         if (!TryGetCli(out var cli)) { CandidateCard.CandidateStatus.Text = "找不到 Rust 核心，请先构建 smartcut-cli。"; return; }
         var inputs = _candidateInputs;
         var quiet = CandidateCard.AllowQuietCuts.IsChecked == true ? inputs.Sound : null;
@@ -230,19 +250,32 @@ public partial class MainWindow
         CandidateCard.CandidateStatus.Text = "正在根据当前证据生成预览…";
         try
         {
+            ReviewScene[] scenes = [];
+            if (gameMode)
+            {
+                CandidateCard.CandidateStatus.Text = "正在分析游戏画面…";
+                scenes = await ReadScenesAsync(source, CandidateMs(duration), session.Token);
+            }
             var result = await Task.Run(() =>
             {
                 session.Token.ThrowIfCancellationRequested();
                 var req = new SuggestionRequest(CandidateMs(duration), percent,
                     speech.Select(r => new CandidateSpan(CandidateMs(r.StartSeconds), CandidateMs(r.EndSeconds))).ToArray(),
                     quiet?.Where(r => r.IsQuiet).Select(r => new CandidateSpan(r.StartMs, r.EndMs)).ToArray() ?? [],
-                    locked.Select(r => new CandidateSpan(CandidateMs(r.StartSeconds), CandidateMs(r.EndSeconds))).ToArray(), ranking);
+                    locked.Select(r => new CandidateSpan(CandidateMs(r.StartSeconds), CandidateMs(r.EndSeconds)))
+                        .Concat(scenes.Select(s => new CandidateSpan(s.StartMs,s.EndMs))).ToArray(), ranking, gameMode);
                 return SuggestionClient.PreviewAsync(cli, req, python, key, session.Token);
             }, session.Token);
             if (session.IsCancellationRequested || _isClosing || _closePending || inputs != CurrentCandidateInputs()) return;
             _candidate = result;
             CandidateCard.CandidateGrid.ItemsSource = result.Keep;
             CandidateCard.CandidateGrid.Visibility = Visibility.Visible;
+            if (gameMode)
+            {
+                CandidateCard.SceneReview.Header = $"游戏画面 · {scenes.Length} 个变化窗口";
+                CandidateCard.SceneReview.Visibility = Visibility.Visible;
+                CandidateCard.SceneRows.ItemsSource = scenes;
+            }
             if (result.Ranking is { } ranked)
             {
                 CandidateCard.RankReview.Header = $"{ranked.Model} · 查看 {ranked.Reasons.Length} 条依据";
@@ -270,6 +303,30 @@ public partial class MainWindow
             _candidateFinished = null;
             UpdateCandidateControls();
         }
+    }
+
+    private async Task<ReviewScene[]> ReadScenesAsync(string source, long duration, CancellationToken token)
+    {
+        var info = new System.IO.FileInfo(source);
+        long size = info.Length, modified = info.LastWriteTimeUtc.Ticks;
+        if (_sceneCache is { } cached && cached.Source == source && cached.Size == size && cached.Modified == modified && cached.Duration == duration)
+            return cached.Scenes;
+        var reply = await RunCliAsync(["suggest-plan", "--scene-input", source, "--json"], token);
+        using var doc = ParseLastJson(reply);
+        if (reply.ExitCode != 0 || doc is null || !ReadOk(doc.RootElement))
+            throw new System.IO.InvalidDataException(doc is not null && FindObject(doc.RootElement, "error") is { } error
+                ? FindString(error,"message") : "镜头分析没有有效结果。");
+        var root = doc.RootElement;
+        var values = root.GetProperty("events");
+        if (Math.Abs(root.GetProperty("durationMs").GetInt64() - duration) > 1 || values.GetArrayLength() > 100_000)
+            throw new System.IO.InvalidDataException("镜头证据与当前素材不符。");
+        var scenes = values.EnumerateArray().Select(s => new ReviewScene(s.GetProperty("timeMs").GetInt64(),
+            s.GetProperty("startMs").GetInt64(), s.GetProperty("endMs").GetInt64(), s.GetProperty("changePercent").GetInt32())).ToArray();
+        if (scenes.Any(s => s.StartMs < 0 || s.TimeMs < s.StartMs || s.TimeMs >= s.EndMs || s.EndMs > duration || s.ChangePercent is < 0 or > 100))
+            throw new System.IO.InvalidDataException("镜头保护区间越界。");
+        token.ThrowIfCancellationRequested();
+        _sceneCache = (source, size, modified, duration, scenes);
+        return scenes;
     }
 
     private async void ChangeCandidateKeeps(bool undo)

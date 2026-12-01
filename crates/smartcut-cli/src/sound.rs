@@ -119,7 +119,7 @@ fn stderr_tail(mut stream: impl Read) -> io::Result<String> {
 }
 
 // Media may take minutes to yield even the first boundary; cancellation never waits on a pipe read.
-fn run<T: Send + 'static>(
+pub(crate) fn run<T: Send + 'static>(
     cmd: &mut Command,
     flag: &AtomicBool,
     consume: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
@@ -280,6 +280,24 @@ pub(crate) fn analyze(options: &BTreeMap<String, String>) -> Result<()> {
         (1..=60_000).contains(&minimum),
         "最短低音量区间应为 1 至 60000 毫秒"
     );
+    let cancel = cancel_flag();
+    let ffprobe = require_tool(options, "ffprobe", "ffprobe_path")?;
+    let ffmpeg = require_tool(options, "ffmpeg", "ffmpeg_path")?;
+    let duration_ms = duration(&source, &ffprobe, index, &cancel)?;
+    let intervals = detect(
+        &source,
+        &ffmpeg,
+        index,
+        threshold,
+        minimum,
+        duration_ms,
+        &cancel,
+    )?;
+    check_cancel(&cancel)?;
+    emit_analysis(index, duration_ms, threshold, minimum, intervals)
+}
+
+pub(crate) fn cancel_flag() -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&cancel);
     thread::spawn(move || {
@@ -301,19 +319,16 @@ pub(crate) fn analyze(options: &BTreeMap<String, String>) -> Result<()> {
             }
         }
     });
-    let ffprobe = require_tool(options, "ffprobe", "ffprobe_path")?;
-    let ffmpeg = require_tool(options, "ffmpeg", "ffmpeg_path")?;
-    let duration_ms = duration(&source, &ffprobe, index, &cancel)?;
-    let intervals = detect(
-        &source,
-        &ffmpeg,
-        index,
-        threshold,
-        minimum,
-        duration_ms,
-        &cancel,
-    )?;
-    check_cancel(&cancel)?;
+    cancel
+}
+
+fn emit_analysis(
+    index: u32,
+    duration_ms: u64,
+    threshold: f64,
+    minimum: u64,
+    intervals: Vec<Interval>,
+) -> Result<()> {
     // Serialize rows directly instead of duplicating the full evidence array as a serde_json::Value.
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]

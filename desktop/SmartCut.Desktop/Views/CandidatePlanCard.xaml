@@ -33,6 +33,10 @@
                 <Slider x:Name="CandidatePercent" AutomationProperties.Name="目标保留比例" Minimum="15" Maximum="100" Value="75" TickFrequency="1" IsSnapToTickEnabled="True" SmallChange="1" LargeChange="5" Margin="0,0,8,0"/>
             </DockPanel>
             <CheckBox x:Name="AllowQuietCuts" Content="允许省略已分析的低音量留白（默认保留）" Margin="0,5,0,0"/>
+            <CheckBox x:Name="GameMode" Content="游戏模式 · 保护画面显著变化的前后 1 秒" Margin="0,5,0,0"/>
+            <Expander x:Name="SceneReview" Visibility="Collapsed" Header="复核镜头证据">
+                <ListBox x:Name="SceneRows" MaxHeight="130" DisplayMemberPath="Label" AutomationProperties.Name="镜头证据，选择后定位到源视频"/>
+            </Expander>
             <CheckBox x:Name="ProtectSelectedKeeps" Content="保护保留区间表的选中行" Margin="0,5,0,0"/>
             <WrapPanel Margin="0,8,0,3">
                 <Button x:Name="PreviewCandidateButton" Content="生成预览" Style="{StaticResource ActionButton}" Padding="8,5" />
@@ -52,6 +56,18 @@
                     <DataGridTextColumn Header="建议结束（秒）" Binding="{Binding EndSeconds, StringFormat=F3}" Width="*"/>
                 </DataGrid.Columns>
             </DataGrid>
+            <Expander Header="字幕词表校对" Margin="0,8,0,0">
+                <StackPanel>
+                    <TextBlock Text="每行填入「原词=新词」，也可导入 UTF-8 TSV 词表。相邻多条术语按最长匹配。" FontSize="11" TextWrapping="Wrap"/>
+                    <TextBox x:Name="TermRules" AcceptsReturn="True" MinLines="2" MaxLines="5" VerticalScrollBarVisibility="Auto" Style="{StaticResource Field}" AutomationProperties.Name="字幕术语替换规则"/>
+                    <WrapPanel>
+                        <Button x:Name="ImportTerms" Content="导入…" Style="{StaticResource ActionButton}" Padding="7,4"/>
+                        <Button x:Name="ReviewTerms" Content="复核替换…" Margin="4,0,0,0" Style="{StaticResource ActionButton}" Padding="7,4"/>
+                        <Button x:Name="UndoTerms" Content="撤销校对" Margin="4,0,0,0" Style="{StaticResource ActionButton}" Padding="7,4" IsEnabled="False"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="TermStatus" TextWrapping="Wrap" Margin="0,3,0,0" FontSize="11"/>
+                </StackPanel>
+            </Expander>
         </StackPanel>
     </Border>
 </UserControl>

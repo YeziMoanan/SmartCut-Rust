@@ -6,6 +6,10 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
+#[path = "scenes.rs"]
+mod scenes;
+#[path = "terms.rs"]
+mod terms;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -101,6 +105,12 @@ fn rank(input: Ranking, count: usize, python: &str) -> Result<Ranked> {
 }
 
 pub(crate) fn propose(options: &BTreeMap<String, String>) -> Result<()> {
+    if let Some(path) = options.get("proofread") {
+        return terms::command(&read_bounded(Path::new(path), 16 * 1024 * 1024)?);
+    }
+    if options.contains_key("scene-input") {
+        return scenes::command(options);
+    }
     const LIMIT: u64 = 32 * 1024 * 1024;
     let bytes = read_bounded(Path::new(option(options, "request")?), LIMIT)?;
     let mut value: serde_json::Value =

@@ -14,7 +14,7 @@ internal sealed record RankSentence(int Id, string Text);
 internal sealed record RankRequest(string Provider, string ModelDir, string Model, string Endpoint, bool Consent, RankSentence[] Segments);
 internal sealed record RankReason(int Id, string Reason);
 internal sealed record RankResult(string Model, int[] RankedIds, RankReason[] Reasons);
-internal sealed record SuggestionRequest(long DurationMs, int TargetPercent, CandidateSpan[] Speech, CandidateSpan[] Quiet, CandidateSpan[] Locked, RankRequest? Ranking);
+internal sealed record SuggestionRequest(long DurationMs, int TargetPercent, CandidateSpan[] Speech, CandidateSpan[] Quiet, CandidateSpan[] Locked, RankRequest? Ranking, bool GameMode);
 internal sealed record SuggestionReply(CandidateSpan[] Keep, long EffectiveMs, long TargetMs, long ActualMs, long ProtectedMs, long SourceMs, int TargetPercent, string Reason, RankResult? Ranking);
 
 internal static class SuggestionClient
