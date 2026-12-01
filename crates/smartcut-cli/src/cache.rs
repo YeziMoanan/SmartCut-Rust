@@ -101,36 +101,6 @@ fn evict(
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn prune_respects_leases_and_never_removes_non_cache_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "smartcut-evict-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&dir).unwrap();
-        let busy = dir.join(format!("{}.wav", "a".repeat(64)));
-        let stale = dir.join(format!("{}.wav", "b".repeat(64)));
-        let personal = dir.join("录音.wav");
-        for path in [&busy, &stale, &personal] {
-            fs::write(path, [0; 100]).unwrap();
-        }
-        let active = lease(&busy).unwrap();
-        let summary = evict(entries(&dir, "wav").unwrap(), 0, true).unwrap();
-        assert_eq!(summary["usedBytes"], 100);
-        assert_eq!(summary["busyItems"], 1);
-        assert!(busy.exists() && !stale.exists() && personal.exists());
-        drop(active);
-        fs::remove_dir_all(dir).unwrap();
-    }
-}
-
 pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
     let action = options
         .get("action")
@@ -164,4 +134,34 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
     };
     println!("{}", json!({"ok":true,"cache":result}));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prune_respects_leases_and_never_removes_non_cache_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "smartcut-evict-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let busy = dir.join(format!("{}.wav", "a".repeat(64)));
+        let stale = dir.join(format!("{}.wav", "b".repeat(64)));
+        let personal = dir.join("录音.wav");
+        for path in [&busy, &stale, &personal] {
+            fs::write(path, [0; 100]).unwrap();
+        }
+        let active = lease(&busy).unwrap();
+        let summary = evict(entries(&dir, "wav").unwrap(), 0, true).unwrap();
+        assert_eq!(summary["usedBytes"], 100);
+        assert_eq!(summary["busyItems"], 1);
+        assert!(busy.exists() && !stale.exists() && personal.exists());
+        drop(active);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
