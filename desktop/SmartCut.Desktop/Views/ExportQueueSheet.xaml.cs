@@ -40,7 +40,12 @@ public partial class ExportQueueSheet : UserControl
     {
         if (_adding) return;
         _adding = true;
-        try { await Invoke(["queue","--action","add","--plan",await Freeze()],null); }
+        try
+        {
+            var snapshot = await Freeze();
+            try { await Invoke(["queue","--action","add","--plan",snapshot],null); }
+            finally { File.Delete(snapshot); }
+        }
         finally { _adding = false; }
         await RefreshAsync();
     });

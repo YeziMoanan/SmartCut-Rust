@@ -1023,8 +1023,13 @@ pub(crate) fn export_parsed(
         .clone()
         .context("剪辑计划缺少 outputPath")?;
     let srt_path = request.srt_path.clone().context("剪辑计划缺少 srtPath")?;
-    validate_destinations(&source, &output_path, &srt_path, &plan)?;
+    let _guard = crate::recover::lock_job(&plan.job_id)?;
     let mut database = open_store()?;
+    anyhow::ensure!(
+        database.pending_publication(&plan.job_id)?.is_none(),
+        "这项导出有待补登的文件，请先在最近任务中核对"
+    );
+    validate_destinations(&source, &output_path, &srt_path, &plan)?;
     plan = database
         .save_revision(
             &plan,
@@ -1099,11 +1104,8 @@ fn export_inner(
     let temp_video = temp_path(&output_path)?;
     let temp_srt = temp_path(&srt_path)?;
     let graph_path = temp_video.with_extension("ffgraph");
-    let _temporary_files = TemporaryFiles::new(vec![
-        temp_video.clone(),
-        temp_srt.clone(),
-        graph_path.clone(),
-    ]);
+    let mut temporary_files = TemporaryFiles::new(vec![temp_video.clone(), temp_srt.clone()]);
+    let _graph_cleanup = TemporaryFiles::new(vec![graph_path.clone()]);
     ensure_parent(&output_path)?;
     ensure_parent(&srt_path)?;
     let subtitle_data = plan.srt();
@@ -1263,8 +1265,12 @@ fn export_inner(
         "{}",
         serde_json::json!({"event":"progress","stage":"verify","percent":93,"message":"正在计算产物校验值"})
     );
-    let video_path = output_path.to_string_lossy().into_owned();
-    let subtitle_path = srt_path.to_string_lossy().into_owned();
+    let video_path = std::path::absolute(&output_path)?
+        .to_string_lossy()
+        .into_owned();
+    let subtitle_path = std::path::absolute(&srt_path)?
+        .to_string_lossy()
+        .into_owned();
     let video_size = fs::metadata(&temp_video)?.len();
     let subtitle_size = fs::metadata(&temp_srt)?.len();
     let video_hash = sha256_file(&temp_video, cancel, 93, 97)?;
@@ -1274,12 +1280,6 @@ fn export_inner(
         "{}",
         serde_json::json!({"event":"progress","stage":"publish","percent":99,"message":"正在发布 MP4 与 SRT"})
     );
-    fs::rename(&temp_video, &output_path)
-        .with_context(|| format!("无法发布视频 {}", output_path.display()))?;
-    if let Err(error) = fs::rename(&temp_srt, &srt_path) {
-        remove_published(&output_path)?;
-        return Err(error).with_context(|| format!("无法发布字幕 {}", srt_path.display()));
-    }
     let status = if warnings.is_empty() {
         "completed"
     } else {
@@ -1301,13 +1301,24 @@ fn export_inner(
             verified: true,
         },
     ];
-    if let Err(error) = database.complete_export(&plan, metadata, status) {
-        let video_rollback = remove_published(&output_path);
-        let subtitle_rollback = remove_published(&srt_path);
-        video_rollback?;
-        subtitle_rollback?;
-        return Err(error).context("产物登记失败，已回滚发布文件");
-    }
+    database.prepare_publication(
+        &plan.job_id,
+        &smartcut_store::publication::Publication {
+            revision: plan.revision,
+            staged: [
+                std::path::absolute(&temp_video)?,
+                std::path::absolute(&temp_srt)?,
+            ],
+            outputs: metadata.clone(),
+            status: status.to_string(),
+        },
+    )?;
+    temporary_files.preserve();
+    crate::recover::publish(&temp_video, &output_path)?;
+    crate::recover::publish(&temp_srt, &srt_path)?;
+    database
+        .complete_export(&plan, metadata, status)
+        .context("请从最近任务核对已发布的文件并补登")?;
     println!(
         "{}",
         serde_json::json!({
@@ -1483,13 +1494,6 @@ impl Drop for TemporaryFiles {
         let paths = self.0.iter().map(PathBuf::as_path).collect::<Vec<_>>();
         cleanup(&paths);
     }
-}
-
-fn remove_published(path: &Path) -> Result<()> {
-    if path.exists() {
-        fs::remove_file(path).with_context(|| format!("无法回滚已发布文件 {}", path.display()))?;
-    }
-    Ok(())
 }
 
 fn ensure_parent(path: &Path) -> Result<()> {

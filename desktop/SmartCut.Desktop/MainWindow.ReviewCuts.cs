@@ -88,8 +88,13 @@ public partial class MainWindow
         try
         {
             var source = _sourcePath;
-            var planPath = await WritePlanFileAsync(OutputPathBox.Text, Path.ChangeExtension(OutputPathBox.Text, ".srt"));
-            File.Copy(planPath, snapshot);
+            await _draftSaveLock.WaitAsync();
+            try
+            {
+                var planPath = await WritePlanFileAsync(OutputPathBox.Text, Path.ChangeExtension(OutputPathBox.Text, ".srt"));
+                File.Copy(planPath, snapshot);
+            }
+            finally { _draftSaveLock.Release(); }
             var response = await new Services.CliClient(cli).RunAsync(["suggest-plan","--review",snapshot,"--json"],null,null,CancellationToken.None);
             using var doc = ParseLastJson(response);
             if (doc is null || response.ExitCode != 0 || !ReadOk(doc.RootElement))

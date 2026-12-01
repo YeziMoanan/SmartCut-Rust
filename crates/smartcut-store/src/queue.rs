@@ -53,7 +53,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = match action {
             "cancel" => tx.execute("UPDATE export_queue SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'cancelling' END WHERE id=?1 AND status IN ('running','queued')",[id])?,
-            "retry" => tx.execute("UPDATE export_queue SET status='queued',detail='' WHERE id=?1 AND status IN ('failed','interrupted','cancelled')",[id])?,
+            "retry" => tx.execute("UPDATE export_queue SET status='queued',detail='' WHERE id=?1 AND status IN ('failed','interrupted','cancelled') AND NOT EXISTS(SELECT 1 FROM pending_exports WHERE job_id=?1)",[id])?,
             "up" | "down" => {
                 let pos:i64=tx.query_row("SELECT position FROM export_queue WHERE id=?1 AND status='queued'",[id],|r|r.get(0)).optional()?.ok_or_else(||StoreError::InvalidStatus("只能移动等待中的任务".into()))?;
                 let query=if action=="up" {"SELECT MAX(position) FROM export_queue WHERE status='queued' AND position<?1"} else {"SELECT MIN(position) FROM export_queue WHERE status='queued' AND position>?1"};

@@ -2,6 +2,7 @@
 
 mod backup;
 mod delivered_plan;
+pub mod publication;
 pub mod queue;
 
 use std::path::Path;
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use smartcut_core::EditPlan;
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -185,6 +186,15 @@ impl Store {
         plan.revision = actual;
         if prior.as_ref() == Some(&plan) {
             return Ok(plan);
+        }
+        if transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_exports WHERE job_id=?1)",
+            [&plan.job_id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(StoreError::InvalidStatus(
+                "请先从最近任务核对中断的产物，或放弃该次补登后再修改草稿".into(),
+            ));
         }
         plan.revision = actual + 1;
         let payload = serde_json::to_string(&plan)?;
@@ -481,6 +491,16 @@ impl Store {
             "UPDATE jobs SET status = ?2, updated_at = ?3 WHERE job_id = ?1",
             params![plan.job_id, status, now],
         )?;
+        if transaction.execute(
+            "DELETE FROM pending_exports WHERE job_id=?1",
+            [&plan.job_id],
+        )? > 0
+        {
+            transaction.execute(
+                "UPDATE export_queue SET status=?2,detail='' WHERE id=?1",
+                params![plan.job_id, status],
+            )?;
+        }
         transaction.commit()?;
         Ok(records)
     }
@@ -681,6 +701,9 @@ impl Store {
         }
         if current < 5 {
             self.migrate_delivered_plan()?;
+        }
+        if current < 6 {
+            self.migrate_publications()?;
         }
         Ok(())
     }

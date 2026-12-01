@@ -420,6 +420,10 @@
                                     </Border>
                                 </DataTemplate></ListBox.ItemTemplate>
                             </ListBox>
+                            <WrapPanel>
+                                <Button Content="核对中断的导出" Tag="check" Click="RecoverOutputs_Click" Style="{StaticResource ActionButton}" />
+                                <Button Content="放弃补登" Tag="discard" Click="RecoverOutputs_Click" Style="{StaticResource ActionButton}" Margin="6,0,0,0" />
+                            </WrapPanel>
                         </StackPanel>
                     </Border>
                 </StackPanel>

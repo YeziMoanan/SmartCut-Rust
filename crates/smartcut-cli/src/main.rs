@@ -7,6 +7,7 @@ mod media;
 mod model;
 mod planner;
 mod queue;
+mod recover;
 mod sound;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -136,6 +137,7 @@ fn dispatch(command: &str, options: &BTreeMap<String, String>) -> Result<()> {
         "list-jobs" => list_jobs()?,
         "queue" => queue::command(options)?,
         "load-plan" => load_plan(options)?,
+        "recover-outputs" => recover::command(options)?,
         "events-after" => {
             let seq = options
                 .get("sequence")
