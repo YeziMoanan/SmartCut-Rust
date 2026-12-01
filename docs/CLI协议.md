@@ -13,6 +13,7 @@ WPF 创建当前 Windows 用户可访问的命名管道，启动 Rust CLI 并发
 | `set-asr-config --model-dir PATH --python PATH --json` 或 `set-asr-config --default --json` | 将本地模型目录和解释器保存到 SQLite，或清空这两项设置 |
 | `get-asr-config --json` | 返回 `asrConfig.modelDirectory`、`asrConfig.pythonPath`，未配置的值为 `null` |
 | `inspect-asr-model --model-dir PATH --json` | 仅检查显式目录的离线 ASR 文件名和大小，返回逐文件状态、已找到的必需文件字节数和固定 large-v3 下载参考；不加载模型或下载文件。[字段与示例](模型检查.md#命令行) |
+| `inspect-asr-model --prepare PROFILE --directory DIR --json` | 选择 `large-v3` 或 `qwen-0.5b`，在指定父目录下载或续传固定版本，逐文件校验 SHA-256。 |
 | `transcribe --input FILE --stream-index N [--job-id ID] [--model-dir PATH] [--python PATH] [--language CODE] [--cache-only] [--ffmpeg PATH] [--ffprobe PATH] --json` | 转写一个全局音频流。可关联已存在的任务，返回词级转写 JSON 路径或复用缓存 |
 | set-cache --directory PATH --json；set-cache --default --json | 保存自定义缩略图目录，或恢复默认目录。自定义目录必须已存在 |
 | clear-thumbnails --json | 只清理当前缓存目录顶层文件名符合 64 位十六进制缓存键的 JPG 文件，并返回删除数与释放字节数 |
@@ -27,6 +28,7 @@ WPF 创建当前 Windows 用户可访问的命名管道，启动 Rust CLI 并发
 | `queue --action add --plan FILE` / `add-source --input VIDEO --output MP4` | 两种 action 分别冻结计划或导入整段视频。路径须使用绝对路径。 |
 | `queue --action list` / `run` / `up/down/cancel/retry --id QUEUE_ID` | 管理持久队列和串行导出，返回任务记录或结果。每次调用都须传 `--action`。 |
 | `events-after --id JOB_ID [--sequence N]` | 读取序号 N 后的状态事件，一次最多 500 项。 |
+| `recover-outputs --id JOB_ID [--action check或discard]` | 默认核对暂存或已发布的成片和字幕，补发缺项并登记状态。选择 `discard` 可放弃待发布记录，保留已有交付文件。 |
 | `subtitle-bundle --plan FILE --directory NEW_DIR [--font-size 48]` | 使用计划独立输出简繁 SRT 和 ASS。字号 12–120，返回 included 与 omitted。 |
 | `delivery --id JOB_ID --directory NEW_DIR [--stems true] [--burn true] [--fade true] [--normalize true] [--bgm FILE] [--bgm-db -18]` | 对经哈希验证的成片导出分轨、烧录、剪点淡黑、混音或响度处理。 |
 | `cache --action status/prune/clear` / `set --mib N` / `backup --file FILE` / `restore --file FILE --destination NEW_DB` | 每次选择一个 action，管理 PCM 与转写预算、清理及数据库备份。具体命令见[缓存与恢复](缓存与恢复.md)。 |

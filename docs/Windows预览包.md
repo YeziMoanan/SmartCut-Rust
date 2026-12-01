@@ -14,6 +14,8 @@ $expected = ((Get-Content -LiteralPath ($archive.FullName + '.sha256') -Raw) -sp
 
 ## 从已提交的源码构建
 
+GitHub Actions 的 `Windows preview package` 在推送匹配 `v*-preview.*` 的标签或手动触发时运行。工作流按事件提交号在两个干净目录构建，哈希一致后上传 ZIP 和校验文件。在对应运行页的 Artifacts 中下载。此工作流使用仓库只读权限，GitHub Release 由维护者另行发布。
+
 需要 PowerShell 7、Git、Python 3.11 或更高版本、仓库指定的 Rust 与 .NET SDK，以及 Visual Studio 的 x64 MSVC 工具。脚本从指定 Git 提交导出源码，在临时目录内构建 Rust Release、发布 WPF 并收集文件。
 
 ```powershell

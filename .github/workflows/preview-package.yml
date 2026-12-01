@@ -1,0 +1,38 @@
+name: Windows preview package
+
+on:
+  push:
+    tags: ['v*-preview.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.301
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: Build twice and compare ZIP checksums
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Revision $env:GITHUB_SHA -VerifyReproducible
+      - name: Upload verified ZIP and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: smartcut-preview-win-x64-${{ github.sha }}
+          path: |
+            artifacts/packages/*.zip
+            artifacts/packages/*.zip.sha256
+          if-no-files-found: error
+          compression-level: 0

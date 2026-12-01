@@ -15,10 +15,10 @@ dotnet run --project desktop/SmartCut.Desktop/SmartCut.Desktop.csproj
 
 | 工作 | 操作与结果 |
 | --- | --- |
-| 口播与录播 | 查看素材封面、音轨和低音量区间。对所选轨运行本地 Whisper，选择转写作为字幕。按 15%–100% 目标生成候选，复听句段并锁定要保留的位置。[模型检查](docs/模型检查.md) |
+| 口播与录播 | 查看素材封面、音轨和低音量区间。可在模型卡下载或续传 large-v3 与小型 GGUF，校验后选用。对人声轨运行本地 Whisper，按 15%–100% 目标生成候选，复听句段并锁定要保留的位置。[模型准备](docs/模型检查.md) |
 | 语义与游戏 | 使用时间顺序、单个本地 GGUF 或经确认的远端模型为整句排序。游戏模式保护画面显著变化附近的区间，字幕词表提供逐条复核。[语义排序](docs/语义排序.md) · [游戏与词表](docs/游戏与词表.md) |
 | 批量与恢复 | 将已编辑计划或多个整段视频加入持久队列，调整顺序、取消、重试。从最近任务恢复草稿，配置证据预算并备份数据库。[缓存与恢复](docs/缓存与恢复.md) |
-| 成片与字幕 | 导出硬切 MP4 与 SRT，独立导出简繁字幕和 ASS。基于已验证的成片提取 WAV 分轨、烧录字幕、剪点淡黑、混入循环配乐或应用响度均衡。[媒体验收](docs/媒体验收.md) |
+| 成片与字幕 | 导出硬切 MP4 与 SRT，独立导出简繁字幕和 ASS。基于已验证的成片提取 WAV 分轨、烧录字幕、在原剪点淡黑，或从本地曲库选取循环配乐并调整响度。[媒体验收](docs/媒体验收.md) |
 | Premiere | 在源序列中保存快照，生成可编辑硬切 XML。面板另存新工程，核对导入的剪点，可将双 SRT 导入项目箱。宿主版本与操作验收仍待完成。[Premiere 使用范围](docs/Premiere.md) |
 
 ## 验证进度
@@ -27,4 +27,4 @@ dotnet run --project desktop/SmartCut.Desktop/SmartCut.Desktop.csproj
 
 Cargo、WPF、Python worker 和 Premiere 面板都在此独立仓库维护。构建预览包会生成 SHA-256、SBOM 和本机依赖清单。FFmpeg、ffprobe、模型、Python 运行环境和 Premiere 均由用户另行准备。
 
-[产品需求](docs/需求文档.md) · [CLI 与任务协议](docs/CLI协议.md) · [贡献指南](CONTRIBUTING.md)
+[产品需求](docs/需求文档.md) · [五轮长片与语义验收](docs/长片与质量验收.md) · [CLI 与任务协议](docs/CLI协议.md) · [贡献指南](CONTRIBUTING.md)
