@@ -27,6 +27,19 @@ jobs:
       - name: Build twice and compare ZIP checksums
         shell: pwsh
         run: ./scripts/package-windows.ps1 -Revision $env:GITHUB_SHA -VerifyReproducible
+      - name: Test the packaged launcher and upgrade from the first public preview
+        if: github.repository == 'YeziMoanan/SmartCut-Rust'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $previousDir = Join-Path $env:RUNNER_TEMP 'previous-smartcut-preview'
+          gh release download v0.1.0-preview.1 --repo $env:GITHUB_REPOSITORY --pattern '*.zip*' --dir $previousDir
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $previous = Get-Item (Join-Path $previousDir 'SmartCut-0.1.0-win-x64-679796b0a6d2.zip')
+          if ((Get-FileHash -LiteralPath $previous.FullName).Hash -ne '2c2a07808fa54cfd7f87b2fbd39179b8851f6eb0e7be19c308a477bcf0b8c6df') { throw 'Previous release checksum mismatch' }
+          $package = Get-Item 'artifacts/packages/*.zip'
+          python scripts/verify-install.py --previous $previous.FullName --update $package.FullName
       - name: Upload verified ZIP and checksum
         uses: actions/upload-artifact@v4
         with:

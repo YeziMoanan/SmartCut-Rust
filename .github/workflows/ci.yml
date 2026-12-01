@@ -35,6 +35,8 @@ jobs:
         run: cargo test --locked --workspace
       - name: Build WPF application
         run: dotnet build desktop/SmartCut.Desktop/SmartCut.Desktop.csproj -c Release
+      - name: Check desktop layout at four window sizes
+        run: python scripts/verify-desktop-layout.py --report target/desktop-layout.json
       - name: Verify caption word times and legacy evidence
         run: dotnet run --project tests/captions/CaptionChecks.csproj -c Release
       - name: Build desktop CLI and Premiere bridge
@@ -70,7 +72,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: media-acceptance
-          path: target/media-acceptance.json
+          path: |
+            target/media-acceptance.json
+            target/desktop-layout.json
           if-no-files-found: error
 
   asr-worker:
