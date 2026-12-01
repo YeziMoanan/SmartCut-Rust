@@ -1,0 +1,184 @@
+"""Exercise the public CLI with real, generated video and two distinguishable audio tracks."""
+
+import argparse
+from array import array
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def run(*args, env=None):
+    proc = subprocess.run(args, capture_output=True, env=env, timeout=240)
+    if proc.returncode:
+        raise RuntimeError((proc.stderr + proc.stdout)[-5000:].decode("utf-8", "replace"))
+    return proc.stdout
+
+
+def fixture(ffmpeg, path, duration, rate, vfr=False):
+    # Lossless PCM leaves source samples at the exact declared timeline origin.
+    args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+            f"testsrc2=size=160x90:rate={rate}:duration={duration}"]
+    for frequency in (440, 880):
+        args += ["-f", "lavfi", "-i", f"sine=f={frequency}:r=48000:d={duration}"]
+    args += ["-map", "0:v", "-map", "1:a", "-map", "2:a"]
+    if vfr:
+        args += ["-vf", r"select='not(mod(n,2))+lt(mod(n,9),3)'", "-fps_mode", "vfr"]
+    run(*args, "-c:v", "libx264", "-bf", "0", "-c:a", "pcm_s16le", path)
+
+
+def frame_times(probe, path):
+    data = json.loads(run(probe, "-v", "error", "-select_streams", "v:0",
+                          "-show_frames", "-show_entries", "frame=best_effort_timestamp_time",
+                          "-of", "json", path))
+    return [float(frame["best_effort_timestamp_time"]) for frame in data["frames"]]
+
+
+def verify_audio(ffmpeg, video, track, frequency, seams):
+    rate = 48000
+    data = array("h")
+    data.frombytes(run(ffmpeg, "-v", "error", "-i", video, "-map", f"0:a:{track}",
+                       "-ar", str(rate), "-ac", "1", "-f", "s16le", "-"))
+    if sys.byteorder != "little":
+        data.byteswap()
+    # Each 25 ms window holds exactly 11 or 22 cycles. Test both sides of every join
+    # independently, including the middle of short retained ranges and the file ends.
+    size = rate // 40
+    cos = [math.cos(2 * math.pi * frequency * i / rate) for i in range(size)]
+    sin = [math.sin(2 * math.pi * frequency * i / rate) for i in range(size)]
+    for t in sorted(set(seams)):
+        start = round(t * rate)
+        samples = data[start:start + size]
+        if len(samples) != size:
+            raise AssertionError(f"missing audio near {t:.3f}s on A{track + 1}")
+        energy = sum(v * v for v in samples)
+        tone = sum(v * c for v, c in zip(samples, cos)) ** 2
+        tone += sum(v * s for v, s in zip(samples, sin)) ** 2
+        if energy < size * 100**2 or 2 * tone / (size * energy) < 0.78:
+            raise AssertionError(f"A{track + 1}: lost {frequency} Hz near {t:.3f}s")
+
+
+def verify_cancel(args, root, plan_path):
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    output, subtitle = root / "cancel.mp4", root / "cancel.srt"
+    plan.update(jobId="media-cancellation", outputPath=str(output), srtPath=str(subtitle))
+    request = root / "cancel.json"
+    request.write_text(json.dumps(plan), encoding="utf-8")
+    env = {**os.environ, "SMARTCUT_DATABASE": str(root / "state.db")}
+    # Wait for the child to create its MP4 container before requesting cancellation.
+    command = [args.cli, "export", "--plan", request, "--ffmpeg", args.ffmpeg,
+               "--ffprobe", args.ffprobe, "--json"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env) as proc:
+        start = time.monotonic()
+        while not any(root.glob(".cancel.*.part.mp4")):
+            if proc.poll() is not None:
+                raise AssertionError("render ended before cancellation probe")
+            if time.monotonic() - start > 30:
+                proc.kill()
+                raise AssertionError("render did not start within 30 seconds")
+            time.sleep(0.01)
+        began = time.monotonic()
+        stdout, _ = proc.communicate(input=b"cancel\n", timeout=5)
+        elapsed = time.monotonic() - began
+        if proc.returncode == 0 or json.loads(stdout.splitlines()[-1]).get("ok") is not False:
+            raise AssertionError("cancelled export did not return a terminal error")
+    if output.exists() or subtitle.exists() or list(root.glob(".cancel.*.part.*")):
+        raise AssertionError("cancelled export left a delivery or a partial artifact")
+    result = json.loads(run(args.cli, "list-jobs", "--json", env=env))
+    if not any(j["jobId"] == plan["jobId"] and j["status"] == "cancelled" for j in result["jobs"]):
+        raise AssertionError("cancelled job not persisted")
+    row = dict(case="cancel-render", seconds=round(elapsed, 3), cleaned=True)
+    print(json.dumps(row), flush=True)
+    return row
+
+
+def verify_case(args, root, source, name, keep, expect_frames, expected_duration=None):
+    output = root / f"{name}.mp4"
+    srt = root / f"{name}.srt"
+    plan = root / f"{name}.json"
+    env = {**os.environ, "SMARTCUT_DATABASE": str(root / "state.db")}
+    probed = json.loads(run(args.cli, "probe", "--input", source, "--ffprobe", args.ffprobe, "--json", env=env))
+    duration = probed["media"]["durationSeconds"]
+    times = [0.0]
+    for start, end in keep:
+        times.append(times[-1] + end - start)
+    cue_start = keep[-1][0]
+    cue_end = min(keep[-1][1], cue_start + 0.1)
+    plan.write_text(json.dumps({
+        "schemaVersion": 3, "sourcePath": str(source), "durationSeconds": duration,
+        "outputPath": str(output), "srtPath": str(srt), "outputAudioStreamIndices": [1, 2],
+        "analysisAudioStreamIndex": 2,
+        "keep": [{"startSeconds": a, "endSeconds": b} for a, b in keep],
+        "subtitles": [{"startSeconds": cue_start, "endSeconds": cue_end, "text": "同步"}]
+    }), encoding="utf-8")
+    start = time.perf_counter()
+    events = run(args.cli, "export", "--plan", plan, "--ffmpeg", args.ffmpeg,
+                 "--ffprobe", args.ffprobe, "--json", env=env).splitlines()
+    elapsed = time.perf_counter() - start
+    result = json.loads(events[-1])
+    if result.get("status") != "completed" or len(result["audioStreams"]) != 2:
+        raise AssertionError(result)
+    pts = frame_times(args.ffprobe, output)
+    if len(pts) != expect_frames:
+        raise AssertionError(f"{name}: expected {expect_frames} frames, decoded {len(pts)}")
+    if abs(result["durationSeconds"] - (expected_duration or times[-1])) > 0.075:
+        raise AssertionError(f"{name}: unexpected duration {result['durationSeconds']}")
+    windows = [0.025, times[-1] - 0.05]
+    for seam in times[1:-1]:
+        windows.extend((seam - 0.025, seam))
+    for track, freq in enumerate((440, 880)):
+        verify_audio(args.ffmpeg, output, track, freq, windows)
+    cue_ms = round(times[-2] * 1000)
+    stamp = f"00:00:{cue_ms // 1000:02d},{cue_ms % 1000:03d}"
+    if stamp not in srt.read_text(encoding="utf-8-sig"):
+        raise AssertionError(f"{name}: missing mapped subtitle {stamp}")
+    row = dict(case=name, frames=len(pts), duration=result["durationSeconds"],
+               seconds=round(elapsed, 3), toneWindowsPerTrack=len(set(windows)))
+    print(json.dumps(row), flush=True)
+    return row
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cli", required=True)
+    parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--ffprobe", default="ffprobe")
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args()
+    args.ffmpeg = shutil.which(args.ffmpeg) or args.ffmpeg
+    args.ffprobe = shutil.which(args.ffprobe) or args.ffprobe
+    results = []
+    with tempfile.TemporaryDirectory(prefix="SmartCut 中文 media ") as temp:
+        root = Path(temp)
+        short = root / "双轨 12s.mov"
+        fixture(args.ffmpeg, short, 12, "30")
+        keep = [(1, 3), (8, 10)]
+        results.append(verify_case(args, root, short, "two-cuts", keep, 120))
+        long = root / "双轨 40s.mov"
+        fixture(args.ffmpeg, long, 40, "30")
+        for count in (10, 50, 100, 200):
+            keep = [(i * 40 / count, (i * 40 + 20) / count) for i in range(count)]
+            results.append(verify_case(args, root, long, f"cuts-{count}", keep, 600))
+        results.append(verify_cancel(args, root, root / "cuts-200.json"))
+        for name, rate, vfr in (("ntsc", "30000/1001", False), ("vfr", "30", True)):
+            path = root / f"{name}.mov"
+            fixture(args.ffmpeg, path, 12, rate, vfr)
+            keep = [(1, 3), (8, 10)]
+            expected = sum(any(a <= t < b for a, b in keep) for t in frame_times(args.ffprobe, path))
+            results.append(verify_case(args, root, path, name, keep, expected))
+        shifted = root / "shifted.mov"
+        run(args.ffmpeg, "-v", "error", "-i", short, "-map", "0", "-c", "copy",
+            "-output_ts_offset", "5", shifted)
+        results.append(verify_case(args, root, shifted, "shifted-pts", [(1, 3), (8, 10)], 120))
+    if args.report:
+        args.report.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

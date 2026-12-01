@@ -994,7 +994,17 @@ pub(crate) fn export(
     open_store: fn() -> Result<smartcut_store::Store>,
 ) -> Result<()> {
     let plan_path = PathBuf::from(crate::option(options, "plan")?);
-    let (request, mut plan) = parse(&plan_path)?;
+    let (request, plan) = parse(&plan_path)?;
+    export_parsed(options, request, plan, open_store, &cancellation_receiver())
+}
+
+pub(crate) fn export_parsed(
+    options: &BTreeMap<String, String>,
+    request: PlanFile,
+    mut plan: EditPlan,
+    open_store: fn() -> Result<smartcut_store::Store>,
+    cancel_receiver: &Receiver<()>,
+) -> Result<()> {
     if plan.job_id.is_empty() {
         plan.job_id = format!(
             "job-{}-{}",
@@ -1016,7 +1026,6 @@ pub(crate) fn export(
     database
         .set_job_status(&plan.job_id, "running")
         .context("无法标记任务为运行中")?;
-    let cancel_receiver = cancellation_receiver();
     let result = export_inner(
         options,
         plan.clone(),
@@ -1024,7 +1033,7 @@ pub(crate) fn export(
         output_path,
         srt_path,
         &mut database,
-        &cancel_receiver,
+        cancel_receiver,
     );
     if let Err(error) = &result {
         let status = if error.downcast_ref::<ExportCancelled>().is_some() {
@@ -1078,7 +1087,12 @@ fn export_inner(
     let requested_duration = plan.time_base.ticks_to_seconds(plan.total_output_ticks());
     let temp_video = temp_path(&output_path)?;
     let temp_srt = temp_path(&srt_path)?;
-    let _temporary_files = TemporaryFiles::new(vec![temp_video.clone(), temp_srt.clone()]);
+    let graph_path = temp_video.with_extension("ffgraph");
+    let _temporary_files = TemporaryFiles::new(vec![
+        temp_video.clone(),
+        temp_srt.clone(),
+        graph_path.clone(),
+    ]);
     ensure_parent(&output_path)?;
     ensure_parent(&srt_path)?;
     let subtitle_data = plan.srt();
@@ -1093,12 +1107,18 @@ fn export_inner(
         serde_json::json!({"event":"progress","stage":"prepare","percent":0,"message":"正在准备导出"})
     );
     let filter = build_filter(&plan, &audio_ordinals)?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&graph_path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, filter.as_bytes()))
+        .context("无法写入导出滤镜文件")?;
     let mut command = Command::new(&ffmpeg);
     command
         .args(["-hide_banner", "-nostdin", "-i"])
         .arg(&source)
-        .args(["-filter_complex_threads", "1", "-filter_complex"])
-        .arg(filter)
+        .args(["-filter_complex_threads", "1", "-filter_complex_script"])
+        .arg(&graph_path)
         .args(["-map", "[vout]"]);
     for output_index in 0..audio_count {
         command.args(["-map", &format!("[aout{output_index}]")]);
@@ -1107,6 +1127,8 @@ fn export_inner(
         .args([
             "-c:v",
             "libx264",
+            "-fps_mode",
+            "vfr",
             "-preset",
             "veryfast",
             "-crf",
@@ -1129,17 +1151,28 @@ fn export_inner(
     let stdout = child.stdout.take().context("无法读取 FFmpeg 进度流")?;
     let stderr = child.stderr.take().context("无法读取 FFmpeg 诊断流")?;
     let stderr_thread = std::thread::spawn(move || read_stderr_tail(stderr));
-    let progress_result = read_progress(stdout, requested_duration, cancel);
-    if progress_result
-        .as_ref()
-        .is_err_and(|error| error.downcast_ref::<ExportCancelled>().is_some())
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = stderr_thread.join();
-        return progress_result;
-    }
-    let status = child.wait().context("等待 FFmpeg 完成失败")?;
+    let progress_thread = std::thread::spawn(move || read_progress(stdout, requested_duration));
+    // Progress pipes can remain silent while FFmpeg seeks, opens a codec or drains a long GOP.
+    let status = loop {
+        if let Err(error) = check_cancelled(cancel) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_thread.join();
+            let _ = progress_thread.join();
+            return Err(error);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_thread.join();
+                let _ = progress_thread.join();
+                return Err(error).context("等待 FFmpeg 完成失败");
+            }
+        }
+    };
     let stderr_tail = stderr_thread
         .join()
         .unwrap_or_else(|_| "无法读取 FFmpeg 诊断信息".to_owned());
@@ -1150,7 +1183,9 @@ fn export_inner(
             stderr_tail
         );
     }
-    progress_result?;
+    progress_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("无法读取 FFmpeg 进度信息"))??;
     if !temp_video.is_file() || fs::metadata(&temp_video)?.len() == 0 {
         bail!("FFmpeg 没有生成有效视频文件");
     }
@@ -1527,17 +1562,19 @@ fn build_filter(plan: &EditPlan, audio_ordinals: &[usize]) -> Result<String> {
         }
         return Ok(graph.join(";"));
     }
-    graph.push(format!(
-        "[0:v:0]split={count}{}",
-        (0..count).map(|i| format!("[vsrc{i}]")).collect::<String>()
-    ));
+    let mut branches = FilterBranches {
+        plan,
+        graph: &mut graph,
+    };
+    branches.split("0:v:0", "vsrc", false, 0, count);
     for (track, source_ordinal) in audio_ordinals.iter().enumerate() {
-        graph.push(format!(
-            "[0:a:{source_ordinal}]asplit={count}{}",
-            (0..count)
-                .map(|i| format!("[asrc{track}_{i}]"))
-                .collect::<String>()
-        ));
+        branches.split(
+            &format!("0:a:{source_ordinal}"),
+            &format!("asrc{track}_"),
+            true,
+            0,
+            count,
+        );
     }
     let mut concat_inputs = String::new();
     for (index, range) in plan.keep.iter().enumerate() {
@@ -1561,13 +1598,65 @@ fn build_filter(plan: &EditPlan, audio_ordinals: &[usize]) -> Result<String> {
     Ok(graph.join(";"))
 }
 
-fn read_progress(stdout: impl Read, duration: f64, cancel: &Receiver<()>) -> Result<()> {
+struct FilterBranches<'a> {
+    plan: &'a EditPlan,
+    graph: &'a mut Vec<String>,
+}
+
+impl FilterBranches<'_> {
+    // Trim each group to its source window before fanning frames out again. Every
+    // split has at most eight outputs, even for plans containing hundreds of cuts.
+    fn split(&mut self, input: &str, prefix: &str, audio: bool, first: usize, end: usize) {
+        let count = end - first;
+        let filter = if audio { "asplit" } else { "split" };
+        if count <= 8 {
+            let labels: String = (first..end).map(|i| format!("[{prefix}{i}]")).collect();
+            self.graph
+                .push(format!("[{input}]{filter}={count}{labels}"));
+            return;
+        }
+        let group_size = count.div_ceil(8);
+        let groups: Vec<_> = (first..end)
+            .step_by(group_size)
+            .map(|start| (start, end.min(start + group_size)))
+            .collect();
+        let labels: String = groups
+            .iter()
+            .map(|(start, _)| format!("[{prefix}g{first}_{end}_{start}]"))
+            .collect();
+        self.graph
+            .push(format!("[{input}]{filter}={}{labels}", groups.len()));
+        let trim = if audio { "atrim" } else { "trim" };
+        for (start, stop) in groups {
+            let from = self
+                .plan
+                .time_base
+                .ticks_to_seconds(self.plan.keep[start].start);
+            let to = self
+                .plan
+                .time_base
+                .ticks_to_seconds(self.plan.keep[stop - 1].end);
+            let label = if stop == start + 1 {
+                format!("{prefix}{start}")
+            } else {
+                format!("{prefix}window{start}_{stop}")
+            };
+            self.graph.push(format!(
+                "[{prefix}g{first}_{end}_{start}]{trim}=start={from:.6}:end={to:.6}[{label}]"
+            ));
+            if stop > start + 1 {
+                self.split(&label, prefix, audio, start, stop);
+            }
+        }
+    }
+}
+
+fn read_progress(stdout: impl Read, duration: f64) -> Result<()> {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let mut reported = 0;
     let mut completed = false;
     loop {
-        check_cancelled(cancel)?;
         if reader
             .read_line(&mut line)
             .context("读取 FFmpeg 进度失败")?
