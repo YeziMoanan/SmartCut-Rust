@@ -558,15 +558,17 @@ pub(crate) fn configure_asr(options: &BTreeMap<String, String>) -> Result<()> {
         store.set_setting("asr_model_directory", "")?;
         store.set_setting("asr_python_path", "")?;
     } else {
-        let model = option(options, "model-dir")?.trim();
         let python = option(options, "python")?.trim();
-        if !model.is_empty() && !Path::new(model).is_dir() {
-            bail!("本地模型目录不存在: {model}");
-        }
         if !python.is_empty() && Path::new(python).is_absolute() && !Path::new(python).is_file() {
             bail!("Python 解释器不存在: {python}");
         }
-        store.set_setting("asr_model_directory", model)?;
+        if let Some(model) = options.get("model-dir") {
+            let model = model.trim();
+            if !model.is_empty() && !Path::new(model).is_dir() {
+                bail!("本地模型目录不存在: {model}");
+            }
+            store.set_setting("asr_model_directory", model)?;
+        }
         store.set_setting("asr_python_path", python)?;
     }
     println!(
@@ -594,6 +596,16 @@ pub(crate) fn get_asr_config() -> Result<()> {
             }
         })
     );
+    Ok(())
+}
+
+pub(crate) fn configure_rank_python(options: &BTreeMap<String, String>) -> Result<()> {
+    let path = option(options, "python")?.trim();
+    if !Path::new(path).is_absolute() || !Path::new(path).is_file() {
+        bail!("本地排序解释器不存在: {path}");
+    }
+    store()?.set_setting("rank_python_path", path)?;
+    println!("{}", serde_json::json!({"ok":true}));
     Ok(())
 }
 

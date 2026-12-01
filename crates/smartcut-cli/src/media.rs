@@ -196,7 +196,8 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
             serde_json::json!({
                 "legacyEditPreferences": crate::migration::preferences_from_store(&database)?,
                 "modelDirectory": database.get_setting("asr_model_directory")?.filter(|value| !value.is_empty()),
-                "pythonPath": database.get_setting("asr_python_path")?.filter(|value| !value.is_empty())
+                "pythonPath": database.get_setting("asr_python_path")?.filter(|value| !value.is_empty()),
+                "rankPythonPath": database.get_setting("rank_python_path")?.filter(|value| !value.is_empty())
             }),
             None,
         ),
@@ -227,6 +228,7 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
                     "pythonWorker": true,
                     "modelDirectory": asr_config["modelDirectory"],
                     "pythonPath": asr_config["pythonPath"],
+                    "rankPythonPath": asr_config["rankPythonPath"],
                     "automaticModelDownload": false,
                     "error": asr_config_error
                 }

@@ -6,11 +6,13 @@ WPF 创建当前 Windows 用户可访问的命名管道，启动 Rust CLI 并发
 
 | 命令 | 用途 |
 | --- | --- |
+| `get-tools --json` | 返回 SQLite 中显式配置的 ffmpeg、ffprobe 路径，未设置时为 null。首次启动可用此命令读取已有设置。 |
 | diagnostics --json [--ffmpeg PATH] [--ffprobe PATH] | 返回 ffmpeg/ffprobe 的可用状态、路径和版本，并检查 H.264/libx264 与 AAC 输出编码器；路径可以是工具文件或工具目录 |
 | probe --input FILE --json [--ffprobe PATH] | 探测视频及所有音轨 |
 | thumbnail --input FILE --time-ms N [--width PX] [--height PX] --json [--ffmpeg PATH] | 从视频抽取封面帧并写入或复用本地缩略图缓存 |
 | audio-preview --input FILE --stream-index N --start-ms N [--duration-ms N] --json [--ffmpeg PATH] [--ffprobe PATH] | 按 ffprobe 全局流索引提取短试听；时长限 1–5000 毫秒，输出 48 kHz、双声道、16 位 PCM WAV 到系统临时目录。取消通过 stdin 的 `cancel` 命令发送 |
-| `set-asr-config --model-dir PATH --python PATH --json` 或 `set-asr-config --default --json` | 将本地模型目录和解释器保存到 SQLite，或清空这两项设置 |
+| `set-asr-config --model-dir PATH --python PATH --json` 或 `set-asr-config --default --json` | 将本地模型目录和解释器保存到 SQLite。单独传 `--python PATH` 会保留已配置的模型目录，`--default` 清空这两项设置 |
+| `set-rank-python --python PATH --json` | 保存本地模型排序解释器。桌面下次启动时通过诊断中的 `rankPythonPath` 恢复。 |
 | `get-asr-config --json` | 返回 `asrConfig.modelDirectory`、`asrConfig.pythonPath`，未配置的值为 `null` |
 | `inspect-asr-model --model-dir PATH --json` | 仅检查显式目录的离线 ASR 文件名和大小，返回逐文件状态、已找到的必需文件字节数和固定 large-v3 下载参考；不加载模型或下载文件。[字段与示例](模型检查.md#命令行) |
 | `inspect-asr-model --prepare PROFILE --directory DIR --json` | 从 `large-v3`、`qwen-0.5b`、`qwen-4b`、`qwen-8b`、`qwen-14b` 中选择档位，在指定父目录下载或续传固定版本，逐文件校验 SHA-256。`--rank-catalog true` 列出实际文件、字节数与修订。 |

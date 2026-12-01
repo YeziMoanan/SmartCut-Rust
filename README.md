@@ -4,7 +4,7 @@ SmartCut 是 Windows x64 桌面剪辑助手。导入视频，试听并选择人�
 
 ## 开始使用
 
-从 [GitHub Releases](https://github.com/YeziMoanan/SmartCut-Rust/releases) 下载 Windows x64 预览 ZIP，解压到同一目录，安装 .NET 10 Desktop Runtime，打开 `SmartCut.Desktop.exe`。需要切换版本时可使用随包提供的 `SmartCut.ps1` 安装和回退。在“媒体工具”选择独立安装的 FFmpeg 和 ffprobe。开发者可以从固定版本工具链直接运行。参见[使用指南](docs/使用指南.md)和[预览包说明](docs/Windows预览包.md)。
+从 [GitHub Releases](https://github.com/YeziMoanan/SmartCut-Rust/releases) 下载 Windows x64 预览 ZIP，完整解压，双击 **一键补齐环境并启动.cmd**。启动器会检查 .NET 10 Desktop Runtime、FFmpeg 和 ffprobe，准备好后打开剪辑助手。需要切换版本时可使用随包提供的 `SmartCut.ps1` 安装和回退。应用内的“媒体工具”也可一键补齐环境，或选择自己的 FFmpeg 和 ffprobe。开发者可以从固定版本工具链直接运行。参见[使用指南](docs/使用指南.md)和[预览包说明](docs/Windows预览包.md)。
 
 ```powershell
 cargo build --locked -p smartcut-cli -p smartcut-premiere
@@ -26,6 +26,6 @@ dotnet run --project desktop/SmartCut.Desktop/SmartCut.Desktop.csproj
 
 版本 `0.1.0` 提供可运行的 M1、M2 与 M3 预览功能。实际 FFmpeg 双轨输入在保留 [1,3)、[8,10) 后产生 4 秒、120 帧，10/50/100/200 段均产生预期的 600 帧。中文合成双轨已用本机 large-v3 完成冷、热缓存和换轨验证。Premiere 当前有 Rust 夹具和模拟宿主测试。真实长录播、人工剪辑质量、桌面交互和 Premiere 重开与重链接各有独立验收条件。[逐项功能清单](docs/功能清单.md) · [开发与测试](docs/开发文档.md)
 
-Cargo、WPF、Python worker 和 Premiere 面板都在此独立仓库维护。构建预览包会生成 SHA-256、SBOM 和本机依赖清单。FFmpeg、ffprobe、模型、Python 运行环境和 Premiere 均由用户另行准备。
+Cargo、WPF、Python worker 和 Premiere 面板都在此独立仓库维护。构建预览包会生成 SHA-256、SBOM 和本机依赖清单。运行时和媒体工具按需下载到当前用户目录。本地语音识别和模型排序环境可分别选装，模型在模型卡中选择，Premiere 需单独安装。
 
 [产品需求](docs/需求文档.md) · [五轮长片与语义验收](docs/长片与质量验收.md) · [CLI 与任务协议](docs/CLI协议.md) · [贡献指南](CONTRIBUTING.md)

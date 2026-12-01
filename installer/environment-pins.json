@@ -1,0 +1,28 @@
+{
+  "dotnetVersion": "10.0.15",
+  "mediaVersion": "9.1",
+  "runtime": {
+    "file": "dotnet-runtime-10.0.15-win-x64.zip",
+    "url": "https://dotnetcli.blob.core.windows.net/dotnet/Runtime/10.0.15/dotnet-runtime-10.0.15-win-x64.zip",
+    "source": "https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/10.0/releases.json",
+    "bytes": 36980907,
+    "algorithm": "SHA512",
+    "hash": "06f0bedd59ae4ac722ada805a6d6bbf605bcdc790c71f59b7003878072902b5cde5dec8c40c0baa81192660d4748e9d79afdbdcb0c0ea9d6b821d0a044c4c6dd"
+  },
+  "desktop": {
+    "file": "windowsdesktop-runtime-10.0.15-win-x64.zip",
+    "url": "https://dotnetcli.blob.core.windows.net/dotnet/WindowsDesktop/10.0.15/windowsdesktop-runtime-10.0.15-win-x64.zip",
+    "source": "https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/10.0/releases.json",
+    "bytes": 39170881,
+    "algorithm": "SHA512",
+    "hash": "d82ee2e70f0c1ee7af3a908a944541993782aa80a3fd2b2e02a3fdf27edc81c0ad946f14a3fe34bae295f1b7a23f5d35a466239726e4457bb200de0344e077c4"
+  },
+  "media": {
+    "file": "ffmpeg-9.1-essentials_build.zip",
+    "url": "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+    "source": "https://github.com/GyanD/codexffmpeg/releases/tag/9.1",
+    "bytes": 119467219,
+    "algorithm": "SHA256",
+    "hash": "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+  }
+}

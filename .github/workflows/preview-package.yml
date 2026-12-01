@@ -40,6 +40,13 @@ jobs:
           if ((Get-FileHash -LiteralPath $previous.FullName).Hash -ne '2c2a07808fa54cfd7f87b2fbd39179b8851f6eb0e7be19c308a477bcf0b8c6df') { throw 'Previous release checksum mismatch' }
           $package = Get-Item 'artifacts/packages/*.zip'
           python scripts/verify-install.py --previous $previous.FullName --update $package.FullName
+      - name: Prepare a clean user environment and verify the double-click entry point
+        shell: pwsh
+        run: |
+          $package = Get-Item 'artifacts/packages/*.zip'
+          python scripts/verify-environment-launch.py --package $package.FullName --private
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/verify-ai-environment.py --package $package.FullName --install
       - name: Upload verified ZIP and checksum
         uses: actions/upload-artifact@v4
         with:

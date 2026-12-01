@@ -8,4 +8,8 @@
     <AssemblyName>SmartCut.Desktop</AssemblyName>
     <RootNamespace>SmartCut.Desktop</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <Content Include="../../installer/Setup-SmartCut*.ps1;../../installer/environment-pins.json;../../installer/smartcut-*-win-x64.json"
+             Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

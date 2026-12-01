@@ -208,10 +208,25 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <StackPanel>
                                     <TextBlock Text="媒体工具" FontSize="14" FontWeight="Bold" />
-                                    <TextBlock Text="由你本机管理，不会随应用打包" FontSize="10" Foreground="#858B98" Margin="0,3,0,0" />
+                                    <TextBlock Text="基础剪辑环境" FontSize="10" Foreground="#858B98" Margin="0,3,0,0" />
                                 </StackPanel>
                                 <Button x:Name="SaveToolsButton" Grid.Column="1" Content="保存" Style="{StaticResource ActionButton}" Padding="9,6" Click="SaveTools_Click" />
                             </Grid>
+                            <TextBlock Text="检查 .NET、FFmpeg 和 ffprobe，缺少的组件会下载到当前用户目录。全新安装约 196 MB。" TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource Muted}" Margin="0,9,0,0" />
+                            <CheckBox x:Name="IncludeAsrEnvironment" Content="本地语音识别 · 约 101 MB" Margin="0,9,0,0"
+                                      ToolTip="准备 CPU 版 Python 和 faster-whisper。模型权重可在下方模型卡下载。"/>
+                            <CheckBox x:Name="IncludeRankEnvironment" Content="本地模型排序 · 约 35 MB" Margin="0,5,0,0"
+                                      ToolTip="准备 CPU 版 Python 和 llama-cpp-python。模型权重可在下方模型卡下载。"/>
+                            <TextBlock Text="这两项为可选功能，模型权重请在下方模型卡中选择或下载。" TextWrapping="Wrap" FontSize="10" Foreground="{StaticResource Muted}" Margin="0,3,0,0"/>
+                            <WrapPanel Margin="0,9,0,0">
+                                <Button x:Name="PrepareEnvironmentButton" Content="一键补齐环境" Style="{StaticResource PrimaryButton}" Click="PrepareEnvironment_Click" Padding="12,7"/>
+                                <Button x:Name="CancelEnvironmentButton" Content="取消" Visibility="Collapsed" Style="{StaticResource ActionButton}" Click="CancelEnvironment_Click" Margin="6,0,0,0" Padding="9,7"/>
+                            </WrapPanel>
+                            <TextBlock x:Name="EnvironmentSetupStatus" Visibility="Collapsed" TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource Ink}" Margin="0,7,0,0" AutomationProperties.LiveSetting="Polite"/>
+                            <TextBlock x:Name="AsrSetupStatus" Visibility="Collapsed" TextWrapping="Wrap" FontSize="11" Margin="0,4,0,0"/>
+                            <Button x:Name="RetryAsrEnvironmentButton" Content="重试语音识别环境" Tag="asr-cpu" Visibility="Collapsed" Style="{StaticResource ActionButton}" Click="RetryEnvironment_Click" Margin="0,6,0,0"/>
+                            <TextBlock x:Name="RankSetupStatus" Visibility="Collapsed" TextWrapping="Wrap" FontSize="11" Margin="0,4,0,0"/>
+                            <Button x:Name="RetryRankEnvironmentButton" Content="重试本地模型排序环境" Tag="rank-cpu" Visibility="Collapsed" Style="{StaticResource ActionButton}" Click="RetryEnvironment_Click" Margin="0,6,0,0"/>
                             <TextBlock Text="FFmpeg 可执行文件" Style="{StaticResource SectionLabel}" Margin="0,14,0,5" />
                             <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <TextBox x:Name="FfmpegPathBox" Style="{StaticResource Field}" ToolTip="选择 ffmpeg.exe 的完整路径" />

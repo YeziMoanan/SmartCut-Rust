@@ -145,6 +145,7 @@ fn dispatch(command: &str, options: &BTreeMap<String, String>) -> Result<()> {
         "audio-preview" => media::audio_preview_command(options)?,
         "analyze-audio" => sound::analyze(options)?,
         "set-asr-config" => ai::configure_asr(options)?,
+        "set-rank-python" => ai::configure_rank_python(options)?,
         "get-asr-config" => ai::get_asr_config()?,
         "inspect-asr-model" => model::inspect(options)?,
         "suggest-plan" => planner::propose(options)?,
@@ -186,6 +187,7 @@ fn dispatch(command: &str, options: &BTreeMap<String, String>) -> Result<()> {
             println!("{}", serde_json::json!({"ok":true,"events":events}));
         }
         "set-cache" => set_cache(options)?,
+        "get-tools" => get_tools()?,
         "set-tools" => set_tools(options)?,
         "export" => media::export(options, parse_plan_file, store)?,
         other => bail!("未知命令: {other}。运行 smartcut-cli --help 查看用法。"),
@@ -202,7 +204,8 @@ fn print_help() {
          smartcut-cli thumbnail --input FILE --time-ms N [--width PX] [--height PX] [--ffmpeg PATH] [--json]\n\
          smartcut-cli audio-preview --input FILE --stream-index N --start-ms N [--duration-ms N] [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
          smartcut-cli analyze-audio --input FILE --stream-index N [--aux-stream-index M --aux-role game|music|action] [--threshold-db -45] [--minimum-ms 500] [--json]\n\
-         smartcut-cli set-asr-config --model-dir PATH --python PATH [--json]\n\
+         smartcut-cli set-asr-config [--model-dir PATH] --python PATH [--json]\n\
+         smartcut-cli set-rank-python --python PATH [--json]\n\
          smartcut-cli get-asr-config [--json]\n\
          smartcut-cli inspect-asr-model --model-dir PATH [--json]\n\
          smartcut-cli suggest-plan --request FILE [--json]\n\
@@ -212,6 +215,7 @@ fn print_help() {
          smartcut-cli plan-history --id JOB_ID [--before N] [--json]\n\
          smartcut-cli restore-revision --id JOB_ID --revision N --expected-revision N [--json]\n\
          smartcut-cli load-plan --id JOB_ID [--revision N] [--json]\n\
+         smartcut-cli get-tools [--json]\n\
          smartcut-cli set-tools [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
          smartcut-cli export --plan FILE [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
          FFmpeg 与 ffprobe 由用户独立安装。本程序不会修改系统 PATH。",
@@ -503,6 +507,23 @@ fn load_plan(options: &BTreeMap<String, String>) -> Result<()> {
     println!(
         "{}",
         serde_json::json!({ "ok": true, "plan": from_core_plan(&plan, None, None) })
+    );
+    Ok(())
+}
+
+fn get_tools() -> Result<()> {
+    let paths = if database_path()?.is_file() {
+        let db = store()?;
+        (
+            db.get_setting("ffmpeg_path")?,
+            db.get_setting("ffprobe_path")?,
+        )
+    } else {
+        (None, None)
+    };
+    println!(
+        "{}",
+        serde_json::json!({ "ffmpeg": paths.0, "ffprobe": paths.1 })
     );
     Ok(())
 }

@@ -195,7 +195,7 @@ public partial class MainWindow
         }
         var editorIdle = _editorEnabled && !_isClosing && !_closePending && !_restoringPlan && !_isImporting
                       && _transcriptionCancellation is null && _soundCancellation is null && _activeExportTask is not { IsCompleted: false };
-        var idle = editorIdle && !_savingCandidate && _calculatingCandidate is null && _preferenceSession is null;
+        var idle = editorIdle && !_readingInitialTools && _environmentCancellation is null && !_savingCandidate && _calculatingCandidate is null && _preferenceSession is null;
         UpdateCutReview(idle);
         UpdateTermsControls(idle);
         UpdatePreferenceControls(idle);

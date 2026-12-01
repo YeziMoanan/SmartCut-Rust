@@ -1,6 +1,6 @@
 # Windows 预览包
 
-在 64 位 Windows 安装 .NET 10 Desktop Runtime 后，将整个 ZIP 解压到一个目录，打开 `SmartCut.Desktop.exe`。配置 FFmpeg、ffprobe 和可选模型的操作见[使用指南](使用指南.md)。Premiere 用户可从压缩包中的面板清单加载插件，步骤见 [Premiere 工程交付](Premiere.md)。ZIP 为未签名的预览版本。
+在 64 位 Windows 上将整个 ZIP 解压到同一个目录，双击 **一键补齐环境并启动.cmd**。它会检查已配置的工具，并在需要时为当前用户下载 .NET 10 桌面运行时、FFmpeg 和 ffprobe，校验通过后启动应用。已有系统级 .NET 10 Desktop Runtime 时，也可直接打开 `SmartCut.Desktop.exe`。配置 FFmpeg、ffprobe 和可选模型的操作见[使用指南](使用指南.md)。Premiere 用户可从压缩包中的面板清单加载插件，步骤见 [Premiere 工程交付](Premiere.md)。ZIP 为未签名的预览版本。
 
 可以先核对下载文件。下面的命令在 ZIP 及其同名 `.sha256` 文件所在目录运行。
 
@@ -48,4 +48,4 @@ pwsh -File scripts/package-windows.ps1 -VerifyReproducible
 
 在 Windows 上运行 `python scripts/verify-install.py --previous <旧版.zip> --update <新版.zip>` 可复验安装和回退。脚本使用临时用户目录，检查两个已安装 CLI、坏包拒绝、卸载重试及草稿数据库的逐字节一致性。
 
-包内的 `package-manifest.json` 记录源码提交、工具版本、每个载荷文件的 SHA-256、四个 PE 文件的直接 DLL 依赖和外置运行时。`SBOM.cdx.json` 列出所用 Cargo 依赖图、内嵌 SQLite 版本及外置 .NET 框架。依赖许可证见 `licenses/`。FFmpeg、ffprobe、Python 包和模型由用户独立准备。构建会检查允许的可执行文件、嵌套归档文件头、已知 FF 媒体库名称、PE 依赖和构建机路径，并在写完 ZIP 后逐项重新计算哈希。
+包内的 `package-manifest.json` 记录源码提交、工具版本、每个载荷文件的 SHA-256、四个 PE 文件的直接 DLL 依赖和外置运行时。`SBOM.cdx.json` 列出所用 Cargo 依赖图、内嵌 SQLite 版本及外置 .NET 框架。依赖许可证见 `licenses/`。基础环境及可选的语音识别、模型排序环境由补齐入口按需获取，模型权重通过应用中的模型卡管理。构建会检查允许的可执行文件、嵌套归档文件头、已知 FF 媒体库名称、PE 依赖和构建机路径，并在写完 ZIP 后逐项重新计算哈希。

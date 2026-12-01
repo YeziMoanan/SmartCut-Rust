@@ -35,8 +35,6 @@ jobs:
         run: cargo test --locked --workspace
       - name: Build WPF application
         run: dotnet build desktop/SmartCut.Desktop/SmartCut.Desktop.csproj -c Release
-      - name: Check desktop layout at four window sizes
-        run: python scripts/verify-desktop-layout.py --report target/desktop-layout.json
       - name: Verify caption word times and legacy evidence
         run: dotnet run --project tests/captions/CaptionChecks.csproj -c Release
       - name: Build desktop CLI and Premiere bridge
@@ -44,6 +42,8 @@ jobs:
       - name: Provision verified external FFmpeg tools for tests
         shell: pwsh
         run: ./scripts/ci-media.ps1
+      - name: Check the desktop environment setup and layout at four window sizes
+        run: python scripts/verify-desktop-layout.py --environment-cli target/debug/smartcut-cli.exe --report target/desktop-layout.json
       - name: Check decoded media, separate tracks, captions and cancellation
         run: python scripts/verify-media.py --cli target/debug/smartcut-cli.exe --report target/media-acceptance.json
       - name: Test real selected-track sound evidence

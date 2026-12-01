@@ -260,7 +260,12 @@ try {
         $active = Join-Path (Join-Path $versions $state.active) 'SmartCut.Desktop.exe'
         Assert-PlainPath $active
         if (-not [IO.File]::Exists($active)) { throw 'The active desktop executable is missing.' }
-        if ($Action -eq 'Launch') { Start-Process -FilePath $active -WorkingDirectory ([IO.Path]::GetDirectoryName($active)) }
+        if ($Action -eq 'Launch') {
+            $activeFolder = [IO.Path]::GetDirectoryName($active)
+            $launcher = Join-Path $activeFolder 'Start-SmartCut.ps1'
+            if ([IO.File]::Exists($launcher)) { & $launcher }
+            else { Start-Process -FilePath $active -WorkingDirectory $activeFolder }
+        }
         [pscustomobject]@{active=$state.active; previous=$state.previous; versions=@($state.versions); executable=$active} | ConvertTo-Json -Depth 4
     }
 } finally { $lock.Dispose() }

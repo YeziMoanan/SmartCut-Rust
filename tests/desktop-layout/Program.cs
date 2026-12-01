@@ -19,7 +19,8 @@ static class DesktopLayout
 
     static void Run(string[] args)
     {
-        if (args is not ["timing"] and not ["layout"] and not ["sound", _, _]) throw new ArgumentException("Expected timing, layout or sound CLI SOURCE.");
+        if (args is not ["timing"] and not ["layout"] and not ["sound", _, _] and not ["environment", _, _, _])
+            throw new ArgumentException("Expected timing, layout, sound CLI SOURCE or environment CLI FFMPEG FFPROBE.");
         using var state = new IsolatedDirectory();
         var app = new App();
         app.InitializeComponent();
@@ -27,6 +28,12 @@ static class DesktopLayout
         var main = new MainWindow();
         var constructMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         var measurements = new List<object>();
+        if (args is ["environment", var core, var ffmpeg, var ffprobe])
+        {
+            EnvironmentChecks.Check(main, core, ffmpeg, ffprobe);
+            AssertUnpresented(main);
+            return;
+        }
         if (args is ["sound", var cli, var fixture])
         {
             SoundProtection.Check(main, cli, fixture);
@@ -44,6 +51,7 @@ static class DesktopLayout
                 CheckWindow(main, size, measurements, [
                     ButtonWith(main, "旧版数据导入…"), ButtonWith(main, "☷   导出队列"), Named(main, "HeaderImportButton"),
                     Named(main, "ContinuousTrackBox"), Named(main, "ContinuousStartBox"), Named(main, "PrepareAsrButton"),
+                    Named(main, "PrepareEnvironmentButton"), Named(main, "IncludeAsrEnvironment"), Named(main, "IncludeRankEnvironment"),
                     Named(candidate, "PreferencePanel"), Named(candidate, "ReviewCuts"), ButtonWith(main, "成片与工程交付…"),
                     Named(main, "HistoryButton"), ButtonWith(main, "核对中断的导出"), ButtonWith(main, "放弃补登")
                 ]);

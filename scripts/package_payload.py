@@ -60,7 +60,12 @@ def build(args):
         add(name, publish / name)
     for name in ("README.md", "LICENSE", "ai-worker/requirements.txt", "ai-worker/llm-requirements.txt"):
         add(name, source / name)
-    add("SmartCut.ps1", source / "installer" / "SmartCut.ps1")
+    for name in ("SmartCut.ps1", "Start-SmartCut.ps1", "一键补齐环境并启动.cmd",
+                 "Setup-SmartCut.ps1", "environment-pins.json", "Setup-SmartCutAI.ps1",
+                 "smartcut-asr-win-x64.json", "smartcut-rank-win-x64.json"):
+        add(name, source / "installer" / name)
+        if name.endswith(".cmd"):
+            payload[name] = payload[name].replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
     for name in ("manifest.json", "panel.js", "host.js", "index.html"):
         add("premiere/panel/" + name, source / "premiere" / "panel" / name)
     for path in sorted((source / "docs").glob("*.md")):

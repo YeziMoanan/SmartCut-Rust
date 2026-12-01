@@ -79,8 +79,16 @@ public partial class MainWindow : Window
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        await RefreshDiagnosticsAsync(restoreConfiguredPaths: true);
+        await LoadEnvironmentAsync();
         await RefreshJobsAsync();
+    }
+
+    private async Task LoadEnvironmentAsync()
+    {
+        _readingInitialTools = true;
+        UpdateTranscriptionControls();
+        try { await RefreshDiagnosticsAsync(restoreConfiguredPaths: true, adoptPreparedTools: true); }
+        finally { _readingInitialTools = false; UpdateTranscriptionControls(); }
     }
 
     private async void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
@@ -116,6 +124,17 @@ public partial class MainWindow : Window
         if (_closePending)
         {
             e.Cancel = true;
+            return;
+        }
+
+        if (_environmentTask is { IsCompleted: false } setup)
+        {
+            e.Cancel = true;
+            _closePending = true;
+            _environmentCancellation?.Cancel();
+            await setup;
+            _closePending = false;
+            Close();
             return;
         }
 
@@ -1063,7 +1082,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task RefreshDiagnosticsAsync(bool restoreConfiguredPaths = false)
+    private async Task<bool> RefreshDiagnosticsAsync(bool restoreConfiguredPaths = false, bool adoptPreparedTools = false)
     {
         if (!TryGetCli(out var cliPath))
         {
@@ -1072,7 +1091,7 @@ public partial class MainWindow : Window
             ToolDetailText.Text = "未找到 smartcut-cli.exe。开发运行前请在仓库根目录执行 cargo build -p smartcut-cli。";
             StorageDetailText.Text = "未找到 Rust CLI，无法读取 SQLite 位置。缓存当前版本尚未实现。";
             SetStatus("Rust CLI 尚未构建");
-            return;
+            return false;
         }
 
         var configRevision = _asrConfigRevision;
@@ -1080,17 +1099,19 @@ public partial class MainWindow : Window
         try
         {
             var result = await RunCliAsync(["diagnostics", "--json"], CancellationToken.None);
-            var document = ParseLastJson(result);
+            using var document = ParseLastJson(result);
             if (document is null || result.ExitCode != 0)
             {
                 ToolStatusText.Text = "诊断读取失败";
                 ToolDetailText.Text = result.Error.LastOrDefault() ?? "Rust 核心没有返回有效诊断。";
                 StorageDetailText.Text = "Rust CLI 未返回有效的存储与缓存诊断。";
                 SetStatus("媒体工具诊断失败");
-                return;
+                return false;
             }
 
             var root = document.RootElement;
+            if (adoptPreparedTools && await AdoptPreparedToolsAsync(root))
+                return await RefreshDiagnosticsAsync(restoreConfiguredPaths);
             if (!_restoredLegacyPreferences && FindPropertyByName(root, "legacyEditPreferences") is { } prefs)
                 ApplyLegacyPreferences(prefs);
             var storage = FindPropertyByName(root, "storage");
@@ -1102,15 +1123,17 @@ public partial class MainWindow : Window
             {
                 FfmpegPathBox.Text = FindConfiguredToolPath(root, "ffmpeg") ?? string.Empty;
                 FfprobePathBox.Text = FindConfiguredToolPath(root, "ffprobe") ?? string.Empty;
+                if (_readingInitialTools && FindPropertyByName(root, "rankPythonPath") is { ValueKind: JsonValueKind.String } rankPython)
+                    CandidateCard.RankPython.Text = rankPython.GetString();
                 await RestoreAsrSettingsAsync(configRevision);
             }
-            var hasFfmpeg = FindToolAvailable(root, "ffmpeg");
-            var hasFfprobe = FindToolAvailable(root, "ffprobe");
+            var hasFfmpeg = ToolResponds(root, "ffmpeg");
+            var hasFfprobe = ToolResponds(root, "ffprobe");
             if (!hasFfmpeg || !hasFfprobe)
             {
                 ToolStatusDot.Fill = new SolidColorBrush(Color.FromRgb(217, 148, 49));
                 ToolStatusText.Text = hasFfmpeg || hasFfprobe ? "工具配置不完整" : "需要配置工具";
-                ToolDetailText.Text = "导入与手动编辑可继续。导出前请配置 ffmpeg.exe 和 ffprobe.exe，或打开 FFmpeg 官方下载页。";
+                ToolDetailText.Text = "点击“一键补齐环境”，或选择已有的 ffmpeg.exe 和 ffprobe.exe。";
                 ToolDetailText.Foreground = new SolidColorBrush(Color.FromRgb(138, 106, 52));
             }
             else
@@ -1156,6 +1179,7 @@ public partial class MainWindow : Window
                 }
             }
             SetStatus("媒体工具诊断完成");
+            return MediaReady(root);
         }
         catch (Exception ex)
         {
@@ -1163,6 +1187,7 @@ public partial class MainWindow : Window
             ToolDetailText.Text = ex.Message;
             StorageDetailText.Text = "读取状态库或缓存位置失败。";
             SetStatus("媒体工具诊断失败");
+            return false;
         }
     }
 
@@ -1520,11 +1545,6 @@ public partial class MainWindow : Window
             RemoveKeepButton,
             AddKeepButton,
             KeepGrid,
-            SaveToolsButton,
-            FfmpegPathBox,
-            ChooseFfmpegButton,
-            FfprobePathBox,
-            ChooseFfprobeButton,
             OpenFfmpegSiteButton,
             AddSubtitleButton,
             RemoveSubtitleButton,
@@ -2066,38 +2086,6 @@ public partial class MainWindow : Window
         if (TryGetProperty(root, "ok", out var ok) && ok.ValueKind is JsonValueKind.True or JsonValueKind.False)
             return ok.GetBoolean();
         return true;
-    }
-
-    private static bool FindToolAvailable(JsonElement root, string name)
-    {
-        if (root.ValueKind == JsonValueKind.Object)
-        {
-            foreach (var property in root.EnumerateObject())
-            {
-                if (property.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-                {
-                    if (property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False) return property.Value.GetBoolean();
-                    if (property.Value.ValueKind == JsonValueKind.String) return !string.IsNullOrWhiteSpace(property.Value.GetString());
-                    if (property.Value.ValueKind == JsonValueKind.Object)
-                    {
-                        var available = FindBoolean(property.Value, "available", "found", "present", "ok", "canRun");
-                        if (available.HasValue) return available.Value;
-                        return !string.IsNullOrWhiteSpace(FindString(property.Value, "path", "executable", "resolvedPath"));
-                    }
-                }
-                if (property.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
-                {
-                    var nested = FindToolAvailable(property.Value, name);
-                    if (nested) return true;
-                }
-            }
-        }
-        else if (root.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var element in root.EnumerateArray())
-                if (FindToolAvailable(element, name)) return true;
-        }
-        return false;
     }
 
     private static string ResolveToolLabel(JsonElement root, string name)
