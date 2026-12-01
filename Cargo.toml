@@ -4,6 +4,7 @@ members = [
     "crates/smartcut-core",
     "crates/smartcut-store",
     "crates/smartcut-cli",
+    "crates/smartcut-premiere",
 ]
 
 [workspace.package]

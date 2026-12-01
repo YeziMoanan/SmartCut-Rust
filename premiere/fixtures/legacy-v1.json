@@ -1,0 +1,38 @@
+{
+  "artifact": {
+    "task_id": "fixture",
+    "stage": "editor",
+    "created_at_unix": 0
+  },
+  "plan": {
+    "schema": "smartcut.edit-plan",
+    "schema_version": 1,
+    "source": {
+      "algorithm": "sha256",
+      "mtime_ns": 0,
+      "path": "fixture-source.mp4",
+      "sha256": "feccc439aca5debd0208adb22aa1df1ab3c43de25dac31033b9f3625f815a68e",
+      "size": 14
+    },
+    "mode": "gameplay",
+    "level": "medium",
+    "config_fingerprint": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "versions": {},
+    "semantic_spans": [],
+    "refined_spans": [],
+    "director_modifications": [],
+    "final_render_spans": [
+      [
+        12.0,
+        14.0
+      ],
+      [
+        16.0,
+        18.0
+      ]
+    ],
+    "evidence": {},
+    "task_seed": "3faf3fa31427446e8b428f32cb40aeb19bfd313cff708fc69c833155ba92c527",
+    "plan_sha256": "e8194a64a05bfb3764427ea43bdbdfeb52139fc636e9670edbed2d6ec87c652d"
+  }
+}

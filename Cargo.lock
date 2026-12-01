@@ -275,6 +275,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "smartcut-premiere"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "sha2",
+ "smartcut-core",
+]
+
+[[package]]
 name = "smartcut-store"
 version = "0.1.0"
 dependencies = [
