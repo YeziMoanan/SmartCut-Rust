@@ -1025,7 +1025,7 @@ pub(crate) fn export_parsed(
     let srt_path = request.srt_path.clone().context("剪辑计划缺少 srtPath")?;
     validate_destinations(&source, &output_path, &srt_path, &plan)?;
     let mut database = open_store()?;
-    database.save_draft(&plan).context("无法保存导出任务")?;
+    plan=database.save_revision(&plan,None).context("无法保存导出任务")?;
     database
         .set_job_status(&plan.job_id, "running")
         .context("无法标记任务为运行中")?;
@@ -1795,6 +1795,7 @@ mod tests {
             source_duration_ticks: 10_000,
             revision: 1,
             keep: vec![TimeRange::new(0, 2_000), TimeRange::new(5_000, 7_000)],
+            locked: vec![],
             output_audio_stream_indices: Some(vec![]),
             analysis_audio_stream_index: None,
             subtitles: Vec::new(),

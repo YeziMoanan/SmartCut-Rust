@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use smartcut_store::{TranscriptRecord, TranscriptStatus};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -196,6 +196,17 @@ fn source_fingerprint(source: &Path) -> Result<(String, u64, String)> {
     hash_field(&mut digest, canonical_text.as_bytes());
     hash_field(&mut digest, metadata.len().to_string().as_bytes());
     hash_field(&mut digest, modified.as_bytes());
+    let mut file = fs::File::open(&canonical)?;
+    let mut sample = [0_u8; 8192];
+    for offset in [
+        0,
+        metadata.len() / 2,
+        metadata.len().saturating_sub(sample.len() as u64),
+    ] {
+        file.seek(SeekFrom::Start(offset))?;
+        let size = file.read(&mut sample)?;
+        hash_field(&mut digest, &sample[..size]);
+    }
     Ok((
         canonical_text,
         metadata.len(),
@@ -678,6 +689,7 @@ pub(crate) fn transcribe_command(options: &BTreeMap<String, String>) -> Result<(
             serde_json::json!({
                 "ok": true,
                 "cached": true,
+                "sourceDecodes": 0,
                 "cacheKey": cache_key,
                 "transcriptPath": cached_path,
                 "segmentCount": result.segments.len(),
@@ -711,6 +723,7 @@ pub(crate) fn transcribe_command(options: &BTreeMap<String, String>) -> Result<(
     };
     save_record(&mut database, &record)?;
 
+    let mut pcm_reused = false;
     let work = (|| -> Result<TranscriptFile> {
         let mut temporary = TemporaryFiles::new(Vec::new());
         let mut reserve = |stem, ext| -> Result<PathBuf> {
@@ -718,7 +731,6 @@ pub(crate) fn transcribe_command(options: &BTreeMap<String, String>) -> Result<(
             temporary.0.push(path.clone());
             Ok(path)
         };
-        let audio_path = reserve("smartcut-asr-audio", "wav")?;
         let worker_result_path = reserve("smartcut-asr-result", "json")?;
         let worker = reserve("smartcut-asr-worker", "py")?;
         temporary
@@ -726,45 +738,63 @@ pub(crate) fn transcribe_command(options: &BTreeMap<String, String>) -> Result<(
             .push(worker_result_path.with_extension("json.tmp"));
         fs::write(&worker, WORKER_SOURCE)?;
         check_cancelled(&cancel)?;
-        emit_progress("preparing_audio", 0.01, "正在提取所选分析音轨");
-        let stream = format!("0:{stream_index}");
-        let mut ffmpeg_command = Command::new(&ffmpeg);
-        ffmpeg_command
-            .args(["-hide_banner", "-loglevel", "error", "-y"])
-            .arg("-i")
-            .arg(&source)
-            .args([
-                "-map",
-                &stream,
-                "-vn",
-                "-sn",
-                "-dn",
-                "-af",
-                "aresample=16000:async=1:first_pts=0",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-c:a",
-                "pcm_s16le",
-                "-f",
-                "wav",
-            ])
-            .arg(&audio_path);
-        let (status, stderr) = run_cancellable(&mut ffmpeg_command, &cancel, "FFmpeg 音轨预处理")?;
-        if !status.success() {
-            bail!(
-                "FFmpeg 提取分析音轨失败（退出码 {:?}）：{}",
-                status.code(),
-                stderr
-            );
+        let pcm_root = crate::cache::pcm_root()?;
+        fs::create_dir_all(&pcm_root)?;
+        let mut pcm_digest = Sha256::new();
+        for field in [
+            source_sig.as_bytes(),
+            &stream_index.to_be_bytes(),
+            decoder.as_bytes(),
+            PREPROCESS_VERSION.as_bytes(),
+        ] {
+            hash_field(&mut pcm_digest, field);
         }
-        if fs::metadata(&audio_path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0)
-            < 44
-        {
-            bail!("FFmpeg 没有生成有效的 16 kHz PCM 音频");
+        let audio_path = pcm_root.join(format!("{:x}.wav", pcm_digest.finalize()));
+        let _pcm_lease = crate::cache::lease(&audio_path)?;
+        pcm_reused = valid_pcm(&audio_path)?;
+        if !pcm_reused {
+            let stage = unique_path(&pcm_root, "smartcut-pcm", "wav")?;
+            temporary.0.push(stage.clone());
+            emit_progress("preparing_audio", 0.01, "正在提取所选分析音轨");
+            let stream = format!("0:{stream_index}");
+            let mut ffmpeg_command = Command::new(&ffmpeg);
+            ffmpeg_command
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .arg("-i")
+                .arg(&source)
+                .args([
+                    "-map",
+                    &stream,
+                    "-vn",
+                    "-sn",
+                    "-dn",
+                    "-af",
+                    "aresample=16000:async=1:first_pts=0",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "pcm_s16le",
+                    "-f",
+                    "wav",
+                ])
+                .arg(&stage);
+            let (status, stderr) =
+                run_cancellable(&mut ffmpeg_command, &cancel, "FFmpeg 音轨预处理")?;
+            if !status.success() {
+                bail!(
+                    "FFmpeg 提取分析音轨失败（退出码 {:?}）：{}",
+                    status.code(),
+                    stderr
+                );
+            }
+            if !valid_pcm(&stage)? {
+                bail!("FFmpeg 没有生成有效的 16 kHz PCM 音频");
+            }
+            fs::rename(&stage, &audio_path).context("无法发布 PCM 缓存")?;
+        } else {
+            emit_progress("preparing_audio", 0.01, "已复用缓存的分析音轨");
         }
         check_cancelled(&cancel)?;
 
@@ -790,11 +820,16 @@ pub(crate) fn transcribe_command(options: &BTreeMap<String, String>) -> Result<(
 
     match work {
         Ok(result) => {
+            let maintenance =
+                crate::cache::quota().and_then(|budget| crate::cache::maintain(budget, true));
             println!(
                 "{}",
                 serde_json::json!({
                     "ok": true,
                     "cached": false,
+                    "pcmReused": pcm_reused,
+                    "sourceDecodes": u32::from(!pcm_reused),
+                    "cacheMaintenanceError": maintenance.err().map(|e| format!("{e:#}")),
                     "cacheKey": cache_key,
                     "transcriptPath": result_path,
                     "segmentCount": result.segments.len(),
@@ -820,6 +855,48 @@ pub(crate) fn transcribe_command(options: &BTreeMap<String, String>) -> Result<(
             Err(error)
         }
     }
+}
+
+fn valid_pcm(path: &Path) -> Result<bool> {
+    let mut f = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let length = f.metadata()?.len();
+    let mut header = [0u8; 12];
+    if length < 44
+        || f.read_exact(&mut header).is_err()
+        || &header[..4] != b"RIFF"
+        || &header[8..] != b"WAVE"
+        || u64::from(u32::from_le_bytes(header[4..8].try_into()?)) + 8 != length
+    {
+        return Ok(false);
+    }
+    let mut valid_format = false;
+    while f.stream_position()?.saturating_add(8) <= length {
+        let mut chunk = [0u8; 8];
+        f.read_exact(&mut chunk)?;
+        let size = u32::from_le_bytes(chunk[4..].try_into()?);
+        let start = f.stream_position()?;
+        if start + u64::from(size) > length {
+            return Ok(false);
+        }
+        match &chunk[..4] {
+            b"fmt " if size >= 16 => {
+                let mut format = [0u8; 16];
+                f.read_exact(&mut format)?;
+                valid_format =
+                    format[..8] == [1, 0, 1, 0, 128, 62, 0, 0] && format[14..16] == [16, 0];
+            }
+            b"data" => return Ok(valid_format && size >= 2 && size % 2 == 0),
+            _ => {}
+        }
+        f.seek(SeekFrom::Start(
+            start + u64::from(size) + u64::from(size % 2),
+        ))?;
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
