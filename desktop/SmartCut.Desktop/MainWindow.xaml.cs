@@ -122,6 +122,16 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_soundTask is { IsCompleted: false })
+        {
+            e.Cancel = true;
+            _closePending = true;
+            await StopSoundAnalysisAsync();
+            _closePending = false;
+            Close();
+            return;
+        }
+
         if (_activeTranscriptionTask is { IsCompleted: false } activeTranscription)
         {
             e.Cancel = true;
@@ -351,6 +361,7 @@ public partial class MainWindow : Window
         SetStatus("正在读取媒体流…");
         try
         {
+            await StopSoundAnalysisAsync();
             await StopTranscriptionAsync();
             await StopAudioPreviewAsync();
             var args = WithToolPaths(["probe", "--input", path, "--json"]);
@@ -398,6 +409,7 @@ public partial class MainWindow : Window
             if (_durationSeconds > 0)
                 Keeps.Add(new KeepSegment { Number = 1, StartSeconds = 0, EndSeconds = _durationSeconds });
             Subtitles.Clear();
+            ClearSoundEvidence();
             ClearTranscript("可选择分析轨并开始转写。");
             RefreshKeepSummary();
 
@@ -608,6 +620,7 @@ public partial class MainWindow : Window
         if (e.PropertyName == nameof(AudioTrackDraft.IsAnalysisSelected)
             && sender is AudioTrackDraft { IsAnalysisSelected: true } selectedTrack)
         {
+            ClearSoundEvidence();
             ClearTranscript("已更换分析轨，可重新转写。");
             _suppressAudioSelectionEvents = true;
             try
@@ -641,7 +654,13 @@ public partial class MainWindow : Window
             SetStatus("音轨试听已停止");
             return;
         }
-        if (string.IsNullOrWhiteSpace(_sourcePath) || _durationSeconds <= 0 || _isImporting || _isClosing)
+        await PreviewAudioTrackAsync(track, (long)Math.Round(SeekSlider.Value * 1000), 5000);
+    }
+
+    private async Task PreviewAudioTrackAsync(AudioTrackDraft track, long requestedStartMs, long durationMs)
+    {
+        var sourcePath = _sourcePath;
+        if (string.IsNullOrWhiteSpace(sourcePath) || _durationSeconds <= 0 || _isImporting || _isClosing)
             return;
         if (_activeExportTask is { IsCompleted: false })
         {
@@ -649,15 +668,17 @@ public partial class MainWindow : Window
             return;
         }
 
+        var stopGeneration = _analysisPreviewGeneration + 1;
         await StopAudioPreviewAsync();
+        if (stopGeneration != _analysisPreviewGeneration || _sourcePath != sourcePath || _isClosing || _closePending
+            || _isImporting || _restoringPlan || _activeExportTask is { IsCompleted: false } || !AudioTracks.Contains(track)) return;
         var generation = ++_analysisPreviewGeneration;
         var cancellation = new CancellationTokenSource();
         _analysisPreviewCancellation = cancellation;
         _analysisPreviewTrack = track;
         track.IsPreviewing = true;
 
-        var sourcePath = _sourcePath;
-        var startMs = Math.Max(0L, (long)Math.Round(SeekSlider.Value * 1_000, MidpointRounding.AwayFromZero));
+        var startMs = Math.Max(0L, requestedStartMs);
         var maximumStart = Math.Max(0L, (long)Math.Floor(_durationSeconds * 1_000) - 1);
         startMs = Math.Min(startMs, maximumStart);
         if (_mediaOpened)
@@ -674,7 +695,7 @@ public partial class MainWindow : Window
                 "audio-preview", "--input", sourcePath,
                 "--stream-index", track.StreamIndex.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "--start-ms", startMs.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                "--duration-ms", "5000", "--json",
+                "--duration-ms", Math.Clamp(durationMs, 1L, 5000L).ToString(System.Globalization.CultureInfo.InvariantCulture), "--json",
             ]);
             var request = RunCliAsync(arguments, cancellation.Token);
             _analysisPreviewTask = request;
@@ -741,17 +762,12 @@ public partial class MainWindow : Window
         }
         finally
         {
-            if (ReferenceEquals(_analysisPreviewTask, null))
+            if (ReferenceEquals(_analysisPreviewCancellation, cancellation))
             {
-                cancellation.Dispose();
-            }
-            else if (_analysisPreviewTask.IsCompleted)
-            {
+                _analysisPreviewCancellation = null;
                 _analysisPreviewTask = null;
-                if (ReferenceEquals(_analysisPreviewCancellation, cancellation))
-                    _analysisPreviewCancellation = null;
-                cancellation.Dispose();
             }
+            cancellation.Dispose();
         }
     }
 
@@ -778,11 +794,25 @@ public partial class MainWindow : Window
     private async Task StopAudioPreviewAsync()
     {
         _analysisPreviewGeneration++;
+        // Detach the old session's resources before awaiting a child process or file cleanup.
+        // A second click may start a newer player while those awaits are outstanding.
         var cancellation = _analysisPreviewCancellation;
-        _analysisPreviewCancellation = null;
-        cancellation?.Cancel();
-
         var request = _analysisPreviewTask;
+        var player = _analysisPreviewPlayer;
+        var track = _analysisPreviewTrack;
+        var path = _analysisPreviewPath;
+        _analysisPreviewCancellation = null;
+        _analysisPreviewTask = null;
+        _analysisPreviewPlayer = null;
+        _analysisPreviewTrack = null;
+        _analysisPreviewPath = null;
+        cancellation?.Cancel();
+        if (track is not null) track.IsPreviewing = false;
+        if (player is not null)
+        {
+            player.Stop();
+            player.Close();
+        }
         if (request is not null)
         {
             try { await request; }
@@ -791,24 +821,8 @@ public partial class MainWindow : Window
             {
                 if (!_isClosing) SetStatus($"停止音轨试听时遇到错误：{LimitText(ex.Message, 100)}");
             }
-            if (ReferenceEquals(_analysisPreviewTask, request)) _analysisPreviewTask = null;
-        }
-        cancellation?.Dispose();
-
-        var player = _analysisPreviewPlayer;
-        _analysisPreviewPlayer = null;
-        if (player is not null)
-        {
-            player.Stop();
-            player.Close();
         }
 
-        var track = _analysisPreviewTrack;
-        _analysisPreviewTrack = null;
-        if (track is not null) track.IsPreviewing = false;
-
-        var path = _analysisPreviewPath;
-        _analysisPreviewPath = null;
         if (!await DeleteManagedAudioPreviewAsync(path) && !_isClosing)
             SetStatus("试听文件仍被占用，超过 24 小时后会在下次试听时清理");
     }
@@ -1310,6 +1324,7 @@ public partial class MainWindow : Window
 
     private async Task ExportAsync()
     {
+        await StopSoundAnalysisAsync();
         if (_activeTranscriptionTask is { IsCompleted: false })
             await StopTranscriptionAsync();
         if (!TryValidatePlan(out var validationMessage))
@@ -1523,6 +1538,7 @@ public partial class MainWindow : Window
         ExportButton.IsEnabled = false;
         try
         {
+            await StopSoundAnalysisAsync();
             await StopTranscriptionAsync();
             SetStatus($"正在恢复 {job.Title}…");
             var result = await RunCliAsync(["load-plan", "--id", job.Id, "--json"], CancellationToken.None);
@@ -1554,6 +1570,7 @@ public partial class MainWindow : Window
             }
             await StopTranscriptionAsync();
             _jobId = plan.JobId ?? job.Id;
+            ClearSoundEvidence();
             ClearTranscript("正在查找此任务的转写证据…");
             var missingAnalysisTrack = plan.AnalysisAudioStreamIndex is { } savedAnalysisIndex
                                        && AudioTracks.Count > 0

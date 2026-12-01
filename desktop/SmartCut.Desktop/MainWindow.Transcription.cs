@@ -21,12 +21,13 @@ public partial class MainWindow
 
     private void UpdateTranscriptionControls()
     {
+        UpdateSoundControls();
         if (TranscriptsGrid is null) return;
         var idle = _editorEnabled && !_isClosing && !_closePending && !_restoringPlan
                    && _transcriptionCancellation is null && !_savingAsrConfig;
         AsrModelPathBox.IsEnabled = AsrPythonPathBox.IsEnabled = idle;
         ChooseAsrModelButton.IsEnabled = ChooseAsrPythonButton.IsEnabled = SaveAsrConfigButton.IsEnabled = idle;
-        TranscribeButton.IsEnabled = idle && AudioTracks.Any(t => t.IsAnalysisSelected)
+        TranscribeButton.IsEnabled = idle && _soundCancellation is null && AudioTracks.Any(t => t.IsAnalysisSelected)
                                      && !string.IsNullOrWhiteSpace(AsrModelPathBox.Text);
         CancelTranscriptionButton.IsEnabled = !_isClosing && !_closePending && _transcriptionCancellation is { IsCancellationRequested: false };
         TranscriptsGrid.IsEnabled = _editorEnabled && !_restoringPlan;
@@ -102,7 +103,7 @@ public partial class MainWindow
 
     private async Task StartTranscriptionAsync(bool cacheOnly)
     {
-        if (_transcriptionCancellation is not null || (!_editorEnabled && !cacheOnly) || _isClosing || _closePending || _isImporting
+        if (_soundCancellation is not null || _transcriptionCancellation is not null || (!_editorEnabled && !cacheOnly) || _isClosing || _closePending || _isImporting
             || _activeExportTask is { IsCompleted: false } || (_restoringPlan && !cacheOnly)) return;
         var source = _sourcePath;
         var track = AudioTracks.FirstOrDefault(t => t.IsAnalysisSelected);

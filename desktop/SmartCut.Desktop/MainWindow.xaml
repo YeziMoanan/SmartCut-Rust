@@ -295,6 +295,28 @@
                     </Border>
 
                     <Border Style="{StaticResource Card}" Padding="14" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Text="声音区间" FontSize="14" FontWeight="Bold" />
+                            <TextBlock Text="连续 0.5 秒低于 −45 dB 的片段会标为低音量，供试听复核。" TextWrapping="Wrap" FontSize="10" Foreground="#78808D" Margin="0,4,0,7" />
+                            <WrapPanel>
+                                <Button x:Name="AnalyzeSoundButton" Content="分析音量" Style="{StaticResource ActionButton}" Padding="8,5" Click="AnalyzeSound_Click" />
+                                <Button x:Name="CancelSoundButton" Content="取消" IsEnabled="False" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" Click="CancelSound_Click" />
+                                <Button x:Name="LocateSoundButton" Content="定位" IsEnabled="False" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" Click="LocateSound_Click" />
+                                <Button x:Name="ListenSoundButton" Content="试听" IsEnabled="False" ToolTip="试听所选区间的前 5 秒" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" Click="ListenSound_Click" />
+                            </WrapPanel>
+                            <TextBlock x:Name="SoundStatus" Text="导入素材后可分析选定音轨。" TextWrapping="Wrap" FontSize="10" Foreground="#78808D" Margin="0,6,0,4" />
+                            <DataGrid x:Name="SoundGrid" MaxHeight="185" IsReadOnly="True" SelectionMode="Single" SelectionUnit="FullRow" AutoGenerateColumns="False" Visibility="Collapsed"
+                                      AutomationProperties.Name="声音区间" SelectionChanged="SoundGrid_SelectionChanged">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="开始（秒）" Binding="{Binding StartSeconds, StringFormat=F3}" Width="*" />
+                                    <DataGridTextColumn Header="结束（秒）" Binding="{Binding EndSeconds, StringFormat=F3}" Width="*" />
+                                    <DataGridTextColumn Header="声音" Binding="{Binding Label}" Width="*" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}" Padding="14" Margin="0,0,0,12">
                         <Grid>
                             <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
                             <TextBlock Text="转写证据" FontSize="14" FontWeight="Bold" />

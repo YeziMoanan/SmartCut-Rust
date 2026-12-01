@@ -1,5 +1,6 @@
 mod ai;
 mod media;
+mod sound;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,7 @@ fn run() -> Result<()> {
         "probe" => media::probe_command(&options)?,
         "thumbnail" => media::thumbnail_command(&options)?,
         "audio-preview" => media::audio_preview_command(&options)?,
+        "analyze-audio" => sound::analyze(&options)?,
         "set-asr-config" => ai::configure_asr(&options)?,
         "get-asr-config" => ai::get_asr_config()?,
         "transcribe" => ai::transcribe_command(&options)?,
@@ -125,6 +127,7 @@ fn print_help() {
          smartcut-cli probe --input FILE [--ffprobe PATH] [--json]\n\
          smartcut-cli thumbnail --input FILE --time-ms N [--width PX] [--height PX] [--ffmpeg PATH] [--json]\n\
          smartcut-cli audio-preview --input FILE --stream-index N --start-ms N [--duration-ms N] [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
+         smartcut-cli analyze-audio --input FILE --stream-index N [--threshold-db -45] [--minimum-ms 500] [--json]\n\
          smartcut-cli set-asr-config --model-dir PATH --python PATH [--json]\n\
          smartcut-cli get-asr-config [--json]\n\
          smartcut-cli transcribe --input FILE --stream-index N [--model-dir PATH] [--python PATH] [--language CODE|auto] [--cache-only] [--json]\n\

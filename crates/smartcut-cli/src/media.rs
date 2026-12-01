@@ -628,6 +628,10 @@ pub(crate) fn audio_preview_command(options: &BTreeMap<String, String>) -> Resul
         ])
         .arg(&source)
         .args(["-map", &stream, "-vn", "-sn", "-dn", "-t", &duration])
+        .args([
+            "-af",
+            &format!("aresample=48000:async=1:first_pts=0,apad=whole_dur={duration_ms}ms"),
+        ])
         .args(["-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "wav"])
         .arg(&output_path);
 

@@ -91,3 +91,7 @@ v3 增加可空字段 `analysisAudioStreamIndex`。桌面默认将第一条音�
 - 任务由 Rust 持久化；界面可以在进程中断后读取最后保存的草稿重新导出。
 
 CLI 协议升级规则：新增字段保持可选；改变字段意义或时间单位时提升 schema 主版本，并由桌面显式拒绝不兼容版本。
+
+## 声音区间
+
+运行 `analyze-audio --input FILE --stream-index N [--threshold-db -45] [--minimum-ms 500] [--ffmpeg PATH] [--ffprobe PATH] --json`。参数 N 是全局音轨索引。返回 `analysis`，含 `streamIndex`、源时长 `durationMs`、`thresholdDb`、`minimumMs` 和 `intervals`；每个区间是左闭右开的源时间 `{startMs,endMs,kind}`，`kind` 为 `silence` 或 `activity`。可通过 stdin 发送一行 `cancel`。
