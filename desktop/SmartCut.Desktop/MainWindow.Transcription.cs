@@ -25,7 +25,9 @@ public partial class MainWindow
         UpdateCandidateControls();
         if (TranscriptsGrid is null) return;
         var idle = _editorEnabled && !_isClosing && !_closePending && !_restoringPlan
-                   && _transcriptionCancellation is null && !_savingAsrConfig;
+                   && _transcriptionCancellation is null && !_savingAsrConfig && !_preparingModel;
+        PrepareAsrButton.IsEnabled = PrepareRankButton.IsEnabled = idle && _modelInspection is null;
+        PauseModelButton.IsEnabled = _preparingModel && _modelInspection is { IsCancellationRequested: false } && !_closePending;
         AsrModelPathBox.IsEnabled = AsrPythonPathBox.IsEnabled = idle;
         InspectAsrModelButton.IsEnabled = idle && _modelInspection is null;
         ChooseAsrModelButton.IsEnabled = ChooseAsrPythonButton.IsEnabled = SaveAsrConfigButton.IsEnabled = idle;

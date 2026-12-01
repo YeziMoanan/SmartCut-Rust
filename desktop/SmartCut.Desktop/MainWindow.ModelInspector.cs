@@ -12,6 +12,78 @@ public partial class MainWindow
     private CancellationTokenSource? _modelInspection;
     private Task? _modelInspectionTask;
     private int _modelPathVersion;
+    private bool _preparingModel;
+
+    private async void PrepareModel_Click(object sender, RoutedEventArgs e)
+    {
+        if (_modelInspection is not null || _isClosing || _closePending ||
+            sender is not System.Windows.Controls.Button { Tag: string profile }) return;
+        var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择模型父目录（再次选择同一目录可续传）" };
+        if (dialog.ShowDialog(this) != true) return;
+        using var session = new CancellationTokenSource();
+        _preparingModel = true;
+        _modelInspection = session;
+        UpdateTranscriptionControls();
+        try
+        {
+            _modelInspectionTask = PrepareModelAsync(profile, dialog.FolderName, session);
+            await _modelInspectionTask;
+        }
+        finally
+        {
+            _modelInspectionTask = null;
+            _modelInspection = null;
+            _preparingModel = false;
+            UpdateTranscriptionControls();
+        }
+    }
+
+    private void PauseModel_Click(object sender, RoutedEventArgs e)
+    {
+        if (_preparingModel) _modelInspection?.Cancel();
+        PauseModelButton.IsEnabled = false;
+    }
+
+    private async Task PrepareModelAsync(string profile, string directory, CancellationTokenSource session)
+    {
+        var token = session.Token;
+        try
+        {
+            await Task.Yield();
+            ModelDownloadStatus.Text = "正在检查下载目录…";
+            var response = await RunCliAsync(["inspect-asr-model", "--prepare", profile, "--directory", directory, "--json"], token, line =>
+            {
+                if (!ReferenceEquals(_modelInspection, session) || token.IsCancellationRequested || _isClosing || _closePending) return;
+                try
+                {
+                    using var progress = JsonDocument.Parse(line);
+                    var p = progress.RootElement;
+                    if (FindString(p, "event") != "modelProgress") return;
+                    var file = FindString(p, "file");
+                    ModelDownloadStatus.Text = FindString(p, "stage") == "download"
+                        ? $"正在下载 {file}  ·  {FormatModelBytes(p.GetProperty("completedBytes").GetUInt64())} / {FormatModelBytes(p.GetProperty("totalBytes").GetUInt64())}"
+                        : $"正在校验 {file}…";
+                }
+                catch (JsonException) { }
+            });
+            token.ThrowIfCancellationRequested();
+            using var doc = ParseLastJson(response);
+            if (response.ExitCode != 0 || doc is null || !ReadOk(doc.RootElement))
+                throw new InvalidDataException(doc is not null && FindObject(doc.RootElement, "error") is { } error
+                    ? FindString(error, "message") : "Rust 核心没有返回有效结果。");
+            var path = doc.RootElement.GetProperty("directory").GetString();
+            if (profile == "large-v3") AsrModelPathBox.Text = path;
+            else CandidateCard.RankModelDir.Text = path;
+            ModelDownloadStatus.Text = profile == "large-v3"
+                ? "语音模型已校验并填入目录。点“保存设置”可供下次使用。"
+                : $"排序模型已校验。候选排序选择“本地 GGUF”可使用本次目录。\n{path}";
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            ModelDownloadStatus.Text = "已暂停。再次点同一模型并选择同一父目录可续传。";
+        }
+        catch (Exception ex) { ModelDownloadStatus.Text = LimitText(ex.Message, 450); }
+    }
 
     private void InvalidateModelInspection()
     {

@@ -3,6 +3,8 @@ use crate::option;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{collections::BTreeMap, fs, io, path::Path};
+#[path = "model_download.rs"]
+mod download;
 
 const REVISION: &str = "edaa852ec7e145841d8ffdb056a99866b5f0a478";
 const LARGE_V3_PAGE: &str = "https://huggingface.co/Systran/faster-whisper-large-v3/tree/edaa852ec7e145841d8ffdb056a99866b5f0a478";
@@ -105,6 +107,9 @@ fn inspect_directory(path: &Path) -> Result<Inspection> {
 }
 
 pub(crate) fn inspect(options: &BTreeMap<String, String>) -> Result<()> {
+    if options.contains_key("prepare") {
+        return download::command(options);
+    }
     let directory = option(options, "model-dir")?;
     ensure!(!directory.trim().is_empty(), "必须显式指定模型目录");
     let inspection = inspect_directory(Path::new(directory))?;

@@ -290,7 +290,7 @@
                                     <TextBlock Text="离线模型文件" FontWeight="SemiBold" FontSize="12" />
                                     <TextBlock x:Name="ModelInspectionStatus" Text="选择模型目录后，可检查本地文件。" TextWrapping="Wrap"
                                                AutomationProperties.LiveSetting="Polite" Foreground="{StaticResource Ink}" FontSize="11" Margin="0,5,0,0" />
-                                    <TextBlock Text="Systran large-v3 参考下载量约 3.09 GB；其他模型大小不同。"
+                                    <TextBlock Text="选择保存位置后从 Hugging Face 下载，可暂停续传。"
                                                TextWrapping="Wrap" Foreground="{StaticResource Muted}" FontSize="11" Margin="0,4,0,0" />
                                     <WrapPanel Margin="0,6,0,0">
                                         <Button x:Name="InspectAsrModelButton" Content="检查模型文件" Style="{StaticResource ActionButton}" Padding="8,5"
@@ -298,6 +298,12 @@
                                         <Button Content="large-v3 模型页 ↗" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0"
                                                 AutomationProperties.Name="用浏览器打开 Systran large-v3 固定版本官方模型页" Click="OpenAsrModelSite_Click" />
                                     </WrapPanel>
+                                    <WrapPanel Margin="0,6,0,0">
+                                        <Button x:Name="PrepareAsrButton" Content="语音模型 · 3.09 GB" Tag="large-v3" Click="PrepareModel_Click" Style="{StaticResource ActionButton}" Padding="8,5" />
+                                        <Button x:Name="PrepareRankButton" Content="排序模型 · 491 MB" Tag="qwen-0.5b" Click="PrepareModel_Click" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" />
+                                        <Button x:Name="PauseModelButton" Content="暂停下载" Click="PauseModel_Click" IsEnabled="False" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" />
+                                    </WrapPanel>
+                                    <TextBlock x:Name="ModelDownloadStatus" TextWrapping="Wrap" FontSize="10" Foreground="{StaticResource Ink}" AutomationProperties.LiveSetting="Polite" />
                                 </StackPanel>
                             </Border>
                             <Grid Margin="0,6,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
