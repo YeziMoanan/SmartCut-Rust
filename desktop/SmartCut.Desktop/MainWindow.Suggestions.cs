@@ -54,14 +54,17 @@ public partial class MainWindow
                 SeekSlider.Value = Math.Clamp(hit.TimeMs / 1000d, 0, SeekSlider.Maximum);
         };
         CandidateCard.RankingMode.SelectionChanged += (_, _) => ConfigureRanking();
-        CandidateCard.RankEndpoint.TextChanged += (_, _) => { CandidateCard.RankKey.Clear(); CandidateOptionsChanged(); };
+        InitializeModelServices();
         CandidateCard.RankModelDir.TextChanged += (_, _) => CandidateOptionsChanged();
-        CandidateCard.RankModelId.TextChanged += (_, _) => CandidateOptionsChanged();
         CandidateCard.RankPython.TextChanged += (_, _) => CandidateOptionsChanged();
-        CandidateCard.BrowseRankModel.Click += (_, _) =>
+        CandidateCard.BrowseRankModel.Click += async (_, _) =>
         {
-            var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择包含单个受支持 Qwen GGUF 文件的目录" };
-            if (dialog.ShowDialog(this) == true) CandidateCard.RankModelDir.Text = dialog.FolderName;
+            var dialog = new Microsoft.Win32.OpenFileDialog { Title = "选择本地 GGUF 模型", Filter = "GGUF 模型|*.gguf", CheckFileExists = true };
+            if (dialog.ShowDialog(this) == true)
+            {
+                CandidateCard.RankModelDir.Text = dialog.FileName;
+                await RememberRankPathAsync(dialog.FileName);
+            }
         };
         CandidateCard.CancelCandidateButton.Click += (_, _) =>
         {
@@ -94,23 +97,15 @@ public partial class MainWindow
         UpdateCandidateControls();
     }
 
-    private string RankProvider => (CandidateCard.RankingMode.SelectedItem as ComboBoxItem)?.Tag as string ?? "rule";
+    private string RankMode => (CandidateCard.RankingMode.SelectedItem as ComboBoxItem)?.Tag as string ?? "rule";
+    private string RankProvider => RankMode == "service" ? _modelProfiles.Active?.Provider ?? "service" : RankMode;
 
     private void ConfigureRanking()
     {
-        var provider = RankProvider;
-        CandidateCard.RankingSettings.Visibility = provider is "rule" or "preference" ? Visibility.Collapsed : Visibility.Visible;
-        CandidateCard.LocalRankSettings.Visibility = provider == "local" ? Visibility.Visible : Visibility.Collapsed;
-        CandidateCard.CloudRankSettings.Visibility = provider is "local" or "rule" ? Visibility.Collapsed : Visibility.Visible;
-        CandidateCard.RankKey.Clear();
-        CandidateCard.RankModelId.Clear();
-        CandidateCard.RankEndpoint.Text = provider switch
-        {
-            "openai" => "https://api.openai.com/v1/chat/completions",
-            "claude" => "https://api.anthropic.com/v1/messages",
-            "gemini" => "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            _ => ""
-        };
+        CandidateCard.RankingSettings.Visibility = RankMode == "local" ? Visibility.Visible : Visibility.Collapsed;
+        CandidateCard.ActiveService.Visibility = RankMode == "service" ? Visibility.Visible : Visibility.Collapsed;
+        CandidateCard.ActiveService.Text = _modelProfiles.Active is { } profile
+            ? $"{profile.Name} · {profile.Model}" : "请先配置要使用的模型服务。";
         CandidateOptionsChanged();
     }
 
@@ -200,7 +195,7 @@ public partial class MainWindow
         UpdateTermsControls(idle);
         UpdatePreferenceControls(idle);
         CandidateCard.GameMode.IsEnabled = idle;
-        CandidateCard.RankingMode.IsEnabled = CandidateCard.RankingSettings.IsEnabled = idle;
+        CandidateCard.RankingMode.IsEnabled = CandidateCard.RankingSettings.IsEnabled = CandidateCard.ManageServices.IsEnabled = idle;
         CandidateCard.CancelCandidateButton.Visibility = _calculatingCandidate is null ? Visibility.Collapsed : Visibility.Visible;
         CandidateCard.CandidatePercentLabel.Text = $"{CandidateCard.CandidatePercent.Value:F0}%";
         CandidateCard.CandidatePercent.IsEnabled = CandidateCard.ProtectSelectedKeeps.IsEnabled = idle;
@@ -233,7 +228,9 @@ public partial class MainWindow
         var percent = (int)Math.Round(CandidateCard.CandidatePercent.Value);
         var duration = _durationSeconds;
         var provider = RankProvider;
-        var remote = provider is "openai" or "gemini" or "claude";
+        var remote = RankMode == "service";
+        var profile = remote ? _modelProfiles.Active : null;
+        if (remote && profile == null) { CandidateCard.CandidateStatus.Text = "请先配置 AI 模型服务。"; return; }
         RankRequest? ranking = null;
         RankResult? cachedRanking = null;
         RankingIdentity? rankIdentity = null;
@@ -246,31 +243,39 @@ public partial class MainWindow
         }
         else if (provider != "rule")
         {
-            var model = CandidateCard.RankModelId.Text.Trim();
+            var model = profile?.Model ?? "";
             var directory = CandidateCard.RankModelDir.Text.Trim();
-            var endpoint = CandidateCard.RankEndpoint.Text.Trim();
+            var endpoint = profile?.Endpoint ?? "";
             if (speech.Length > 5000 || speech.Any(s => s.Text.EnumerateRunes().Count() > 300))
             { CandidateCard.CandidateStatus.Text = "模型排序支持最多 5000 句，每句最多 300 字。可选择按源时间生成候选。"; return; }
-            if (string.IsNullOrEmpty(python) || (remote ? string.IsNullOrEmpty(model) : !System.IO.Directory.Exists(directory)))
-            { CandidateCard.CandidateStatus.Text = "请先填写排序用 Python 解释器和模型。"; return; }
-            if (remote && (!Uri.TryCreate(endpoint.Replace("{model}", Uri.EscapeDataString(model)), UriKind.Absolute, out var uri)
-                || (uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback))
-                || uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0))
-            { CandidateCard.CandidateStatus.Text = "请填写完整 HTTPS 接口地址，自建回环服务也可使用 HTTP。"; return; }
+            if (!remote && (string.IsNullOrEmpty(python) || !(System.IO.File.Exists(directory) || System.IO.Directory.Exists(directory))))
+            { CandidateCard.CandidateStatus.Text = "请选择 GGUF 模型并填写排序用 Python 解释器。"; return; }
             string signature;
             try
             {
-                signature = remote ? "" : string.Join("|", System.IO.Directory.EnumerateFiles(directory,"*.gguf").Take(2)
-                    .Select(p => new System.IO.FileInfo(p)).Select(f=>$"{f.FullName}/{f.Length}/{f.LastWriteTimeUtc.Ticks}"));
+                if (profile is not null)
+                {
+                    profile.Validate(true);
+                    signature = profile.Id.ToString("D");
+                }
+                else
+                {
+                    IEnumerable<string> paths = System.IO.File.Exists(directory) ? [directory] : System.IO.Directory.EnumerateFiles(directory, "*.gguf").Take(2);
+                    signature = string.Join("|", paths.Select(p => new System.IO.FileInfo(p)).Select(f => $"{f.FullName}/{f.Length}/{f.LastWriteTimeUtc.Ticks}"));
+                }
             }
             catch (Exception ex) { CandidateCard.CandidateStatus.Text = LimitText(ex.Message,180); return; }
-            rankIdentity = new RankingIdentity(speech,provider,python, model,endpoint,signature);
+            rankIdentity = new RankingIdentity(speech,provider,remote ? "" : python,model,endpoint,signature);
             if (_rankCache is { } hit && hit.Key == rankIdentity) cachedRanking = hit.Result;
             else
             {
                 var sentences = speech.Select((row, id) => new RankSentence(id, row.Text)).ToArray();
                 if (remote && !ConfirmRanking(endpoint.Replace("{model}", Uri.EscapeDataString(model)), model, sentences)) return;
-                if (remote) { key = CandidateCard.RankKey.Password; CandidateCard.RankKey.Clear(); }
+                if (profile != null)
+                {
+                    try { key = _modelProfiles.KeyFor(profile); }
+                    catch (Exception) { CandidateCard.CandidateStatus.Text = "无法读取密钥，请打开模型服务配置并重新填写。"; return; }
+                }
                 ranking = new RankRequest(provider, remote ? "" : directory, model, endpoint, remote, sentences);
             }
         }

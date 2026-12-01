@@ -149,6 +149,7 @@ fn dispatch(command: &str, options: &BTreeMap<String, String>) -> Result<()> {
         "get-asr-config" => ai::get_asr_config()?,
         "inspect-asr-model" => model::inspect(options)?,
         "suggest-plan" => planner::propose(options)?,
+        "model-service" => planner::model_service::command(options)?,
         "transcribe" => ai::transcribe_command(options)?,
         "clear-thumbnails" => media::clear_thumbnails_command()?,
         "save-plan" => save_plan(options)?,
@@ -209,6 +210,7 @@ fn print_help() {
          smartcut-cli get-asr-config [--json]\n\
          smartcut-cli inspect-asr-model --model-dir PATH [--json]\n\
          smartcut-cli suggest-plan --request FILE [--json]\n\
+         smartcut-cli model-service --action list|test --provider ID --endpoint URL [--model ID] [--json]\n\
          smartcut-cli transcribe --input FILE --stream-index N [--model-dir PATH] [--python PATH] [--language CODE|auto] [--cache-only] [--json]\n\
          smartcut-cli save-plan --plan FILE [--expected-revision N] [--json]\n\
          smartcut-cli list-jobs [--json]\n\

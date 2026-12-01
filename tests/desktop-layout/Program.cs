@@ -7,6 +7,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using SmartCut.Desktop;
 using SmartCut.Desktop.Views;
+using SmartCut.Desktop.Services;
 
 static class DesktopLayout
 {
@@ -19,8 +20,8 @@ static class DesktopLayout
 
     static void Run(string[] args)
     {
-        if (args is not ["timing"] and not ["layout"] and not ["sound", _, _] and not ["environment", _, _, _])
-            throw new ArgumentException("Expected timing, layout, sound CLI SOURCE or environment CLI FFMPEG FFPROBE.");
+        if (args is not ["timing"] and not ["layout"] and not ["sound", _, _] and not ["environment", _, _, _] and not ["service", _, _])
+            throw new ArgumentException("Expected timing, layout, sound CLI SOURCE, environment CLI FFMPEG FFPROBE, or service CLI FIXTURE_URL.");
         using var state = new IsolatedDirectory();
         var app = new App();
         app.InitializeComponent();
@@ -34,6 +35,12 @@ static class DesktopLayout
             AssertUnpresented(main);
             return;
         }
+        if (args is ["service", var serviceCli, var serviceUrl])
+        {
+            ModelServiceChecks.CheckPipe(main, serviceCli, serviceUrl);
+            AssertUnpresented(main);
+            return;
+        }
         if (args is ["sound", var cli, var fixture])
         {
             SoundProtection.Check(main, cli, fixture);
@@ -43,6 +50,12 @@ static class DesktopLayout
 
         if (args[0] == "layout")
         {
+            ModelServiceChecks.Check();
+            var services = new ModelServicesWindow(new ModelProfiles(), (_, _, _, _) => throw new InvalidOperationException("Unexpected service request"));
+            foreach (var size in new Size[] { new(396, 325), new(530, 600) })
+                CheckWindow(services, size, measurements, new[] { "Profiles", "AddProfile", "Preset", "Endpoint", "ApiKey", "RememberKey",
+                    "Model", "ListModels", "TestModel", "Done", "UseProfile" }.Select(name => Named(services, name)).ToArray());
+            AssertUnpresented(services);
             var migration = new MigrationWindow((_, _) => throw new InvalidOperationException("Unexpected migration request"));
             var delivery = new DeliveryWindow("offscreen", 1, (_, _) => throw new InvalidOperationException("Unexpected delivery request"));
             foreach (var size in new Size[] { new(1164, 720), new(1264, 728), new(1350, 728), new(1464, 900) })
@@ -52,7 +65,7 @@ static class DesktopLayout
                     ButtonWith(main, "旧版数据导入…"), ButtonWith(main, "☷   导出队列"), Named(main, "HeaderImportButton"),
                     Named(main, "ContinuousTrackBox"), Named(main, "ContinuousStartBox"), Named(main, "PrepareAsrButton"),
                     Named(main, "PrepareEnvironmentButton"), Named(main, "IncludeAsrEnvironment"), Named(main, "IncludeRankEnvironment"),
-                    Named(candidate, "PreferencePanel"), Named(candidate, "ReviewCuts"), ButtonWith(main, "成片与工程交付…"),
+                    Named(candidate, "PreferencePanel"), Named(candidate, "ManageServices"), Named(candidate, "ReviewCuts"), ButtonWith(main, "成片与工程交付…"),
                     Named(main, "HistoryButton"), ButtonWith(main, "核对中断的导出"), ButtonWith(main, "放弃补登")
                 ]);
             }

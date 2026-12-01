@@ -1,10 +1,11 @@
-"""Bounded, offline sentence ranking using a supported local Qwen GGUF."""
+"""Bounded sentence ranking with local GGUF models or a configured model service."""
 import argparse
 from contextlib import closing
 import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import unicodedata
 import ipaddress
@@ -61,11 +62,16 @@ def load_request(source):
     return data, result
 
 
-def select_model(directory):
-    # Resolve ordinary files only, without recursing into arbitrary model caches.
-    files = [item for item in directory.iterdir() if item.suffix.lower() == ".gguf" and item.is_file()]
-    check(len(files) == 1, "模型目录应只含一份完整的 .gguf 文件；分片或多个量化版本请另选目录。")
-    model = files[0]
+def select_model(path):
+    if path.is_dir():
+        files = [item for item in path.iterdir() if item.suffix.lower() == ".gguf" and item.is_file()]
+        check(len(files) == 1, "请选择包含一个 GGUF 的目录，或直接选择要使用的 GGUF 文件。")
+        model = files[0]
+    else:
+        model = path
+    check(model.suffix.lower() == ".gguf" and model.is_file(), "请选择已有的单文件 GGUF 指令模型。")
+    check(not re.search(r"-\d{5}-of-\d{5}\.gguf$", model.name, re.IGNORECASE),
+          "此 CPU 排序引擎支持单文件 GGUF，请选择尚未分片的量化版本。")
     with model.open("rb") as handle:
         check(handle.read(4) == b"GGUF", "模型缺少 GGUF 文件头，请核对下载是否完整。")
     check(model.stat().st_size <= 12 * 1024**3, "此 CPU 预览档限制 GGUF 文件最大 12 GiB。")
@@ -112,6 +118,20 @@ def assistant_suffix(metadata, model_file):
     raise ValueError("当前 GGUF 文件与支持的 Qwen3 指令模板不匹配，请核对所选档位和文件名。")
 
 
+def rank_with_chat_template(model, segments, grammar):
+    check(bool(model.metadata.get("tokenizer.chat_template")), "此 GGUF 缺少聊天模板，请选择带聊天模板的文本指令模型。")
+    def scores(material):
+        # Quoting delimiters also keeps transcript text from supplying special chat tokens.
+        quoted = material.replace("<", r"\u003c").replace(">", r"\u003e").replace("[", r"\u005b").replace("]", r"\u005d")
+        completion = model.create_chat_completion(
+            messages=[{"role": "user", "content": INSTRUCTION + "\n" + quoted}],
+            grammar=grammar, temperature=0, max_tokens=4, stream=False)
+        label = completion["choices"][0]["message"]["content"].strip()
+        check(label in LABELS, "此 GGUF 未能按聊天模板输出有效分级。")
+        return [float(label == candidate) for candidate in LABELS]
+    return order(segments, scores)
+
+
 def inference(model_file, segments):
     try:
         from importlib.metadata import version
@@ -125,7 +145,12 @@ def inference(model_file, segments):
                          seed=0, use_mmap=True, verbose=False)) as model:
         def tokenize(text, special=False):
             return model.tokenize(text.encode("utf-8"), add_bos=False, special=special)
-        prefix, suffix = tokenize(SYSTEM, True), tokenize(assistant_suffix(model.metadata, model_file), True)
+        try:
+            suffix_text = assistant_suffix(model.metadata, model_file)
+        except ValueError:
+            grammar = llama_cpp.LlamaGrammar.from_string('root ::= [ABCD]', verbose=False)
+            return rank_with_chat_template(model, segments, grammar)
+        prefix, suffix = tokenize(SYSTEM, True), tokenize(suffix_text, True)
         codewords = [tokenize(label) for label in LABELS]
         check(all(len(tokens) == 1 for tokens in codewords) and len({t[0] for t in codewords}) == 4,
               "当前分词器不支持 A/B/C/D 四档，请更换已验证的模型。")
@@ -231,11 +256,11 @@ def run(source, target):
     if provider == "local":
         path = data.get("modelDir")
         check(isinstance(path, str) and path and Path(path).is_absolute(),
-              "modelDir 必须是本地 GGUF 模型目录的绝对路径。")
-        directory = Path(path)
-        check(directory.is_dir(), "找不到模型目录，请选择包含已下载的 Qwen GGUF 的目录。")
-        check(not target.resolve().is_relative_to(directory.resolve()), "结果文件不能覆盖模型目录。")
-        model_file = select_model(directory)
+              "modelDir 必须是 GGUF 文件或模型目录的绝对路径。")
+        location = Path(path)
+        model_file = select_model(location)
+        check(target.resolve() != model_file.resolve(), "结果文件不能覆盖模型文件。")
+        check(not location.is_dir() or not target.resolve().is_relative_to(location.resolve()), "结果文件不能覆盖模型目录。")
         ranked = inference(model_file, segments)
         identity = model_file.name
     else:

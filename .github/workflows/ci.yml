@@ -44,6 +44,8 @@ jobs:
         run: ./scripts/ci-media.ps1
       - name: Check the desktop environment setup and layout at four window sizes
         run: python scripts/verify-desktop-layout.py --environment-cli target/debug/smartcut-cli.exe --report target/desktop-layout.json
+      - name: Discover a model and generate a cut through Rust and the desktop pipe
+        run: python -X utf8 scripts/verify-model-service.py --cli target/debug/smartcut-cli.exe --desktop-checks tests/desktop-layout/bin/Release/net10.0-windows/DesktopLayout.dll
       - name: Check decoded media, separate tracks, captions and cancellation
         run: python scripts/verify-media.py --cli target/debug/smartcut-cli.exe --report target/media-acceptance.json
       - name: Test real selected-track sound evidence

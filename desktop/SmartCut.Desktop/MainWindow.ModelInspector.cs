@@ -77,14 +77,67 @@ public partial class MainWindow
         PauseModelButton.IsEnabled = false;
     }
 
-    private async Task PrepareModelAsync(string profile, string directory, CancellationTokenSource session, bool existing)
+    private async void PrepareHub_Click(object sender, RoutedEventArgs e)
+    {
+        if (_modelInspection is not null || _isClosing || _closePending || !PrepareHubButton.IsEnabled) return;
+        using var session = new CancellationTokenSource();
+        _preparingModel = true;
+        _modelInspection = session;
+        UpdateTranscriptionControls();
+        try
+        {
+            _modelInspectionTask = PrepareHubAsync(HubFileLink.Text.Trim(), session);
+            await _modelInspectionTask;
+        }
+        finally
+        {
+            _modelInspectionTask = null;
+            _modelInspection = null;
+            _preparingModel = false;
+            UpdateTranscriptionControls();
+        }
+    }
+
+    private async Task PrepareHubAsync(string link, CancellationTokenSource session)
+    {
+        try
+        {
+            ModelDownloadStatus.Text = "正在读取模型版本和下载量…";
+            var response = await RunCliAsync(["inspect-asr-model", "--inspect-hub", link, "--json"], session.Token);
+            session.Token.ThrowIfCancellationRequested();
+            using var doc = ParseLastJson(response);
+            if (doc is null || response.ExitCode != 0 || !ReadOk(doc.RootElement))
+                throw new InvalidDataException(doc is not null && FindObject(doc.RootElement, "error") is { } error
+                    ? FindString(error, "message") : "无法读取该模型的下载信息。");
+            var file = doc.RootElement;
+            var bytes = file.GetProperty("bytes").GetUInt64();
+            var name = file.GetProperty("name").GetString();
+            var revision = file.GetProperty("revision").GetString()!;
+            var hash = file.GetProperty("sha256").GetString()!;
+            var pinned = file.GetProperty("url").GetString()!;
+            string details = $"{name}\n{FormatModelBytes(bytes)} · {file.GetProperty("host")}\n{file.GetProperty("repository")} · {revision[..12]}\nSHA-256  {hash}";
+            ModelDownloadStatus.Text = details;
+            if (MessageBox.Show(this, details + "\n\n继续选择保存位置并下载？", "下载排序模型",
+                MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
+            var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择模型父目录（再次选择同一目录可续传）" };
+            if (dialog.ShowDialog(this) != true) return;
+            await PrepareModelAsync("hub", dialog.FolderName, session, false, ["--prepare-hub", pinned,
+                "--bytes", bytes.ToString(CultureInfo.InvariantCulture), "--sha256", hash]);
+        }
+        catch (OperationCanceledException) when (session.IsCancellationRequested) { ModelDownloadStatus.Text = "已取消检查。"; }
+        catch (Exception ex) { ModelDownloadStatus.Text = LimitText(ex.Message, 450); }
+    }
+
+    private async Task PrepareModelAsync(string profile, string directory, CancellationTokenSource session, bool existing,
+                                        string[]? sourceArgs = null)
     {
         var token = session.Token;
         try
         {
             await Task.Yield();
             ModelDownloadStatus.Text = "正在检查下载目录…";
-            var response = await RunCliAsync(["inspect-asr-model", existing ? "--verify-rank" : "--prepare", profile, "--directory", directory, "--json"], token, line =>
+            sourceArgs ??= [existing ? "--verify-rank" : "--prepare", profile];
+            var response = await RunCliAsync(["inspect-asr-model", .. sourceArgs, "--directory", directory, "--json"], token, line =>
             {
                 if (!ReferenceEquals(_modelInspection, session) || token.IsCancellationRequested || _isClosing || _closePending) return;
                 try
@@ -104,18 +157,42 @@ public partial class MainWindow
             if (response.ExitCode != 0 || doc is null || !ReadOk(doc.RootElement))
                 throw new InvalidDataException(doc is not null && FindObject(doc.RootElement, "error") is { } error
                     ? FindString(error, "message") : "Rust 核心没有返回有效结果。");
-            var path = doc.RootElement.GetProperty("directory").GetString();
+            var path = doc.RootElement.GetProperty(profile == "hub" ? "file" : "directory").GetString()
+                ?? throw new InvalidDataException("模型结果缺少保存路径。");
             if (profile == "large-v3") AsrModelPathBox.Text = path;
-            else CandidateCard.RankModelDir.Text = path;
+            else
+            {
+                var mode = CandidateCard.RankingMode.Items.OfType<System.Windows.Controls.ComboBoxItem>()
+                    .FirstOrDefault(item => Equals(item.Tag, "local"));
+                if (mode is not null) CandidateCard.RankingMode.SelectedItem = mode;
+                if (!await RememberRankPathAsync(path)) return;
+            }
             ModelDownloadStatus.Text = profile == "large-v3"
                 ? "语音模型已校验并填入目录。点“保存设置”可供下次使用。"
-                : $"排序模型已校验。候选排序选择“本地 GGUF”可使用本次目录。\n{path}";
+                : $"排序模型已校验，已选为本地 GGUF。\n{path}";
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
             ModelDownloadStatus.Text = "已暂停。再次点同一模型并选择同一父目录可续传。";
         }
         catch (Exception ex) { ModelDownloadStatus.Text = LimitText(ex.Message, 450); }
+    }
+
+    private async Task<bool> RememberRankPathAsync(string path)
+    {
+        CandidateCard.RankModelDir.Text = path;
+        try
+        {
+            var result = await RunCliAsync(["inspect-asr-model", "--remember-rank", path, "--json"], CancellationToken.None);
+            using var doc = ParseLastJson(result);
+            if (result.ExitCode == 0 && doc is not null && ReadOk(doc.RootElement)) return true;
+            throw new IOException("无法写入本地设置。");
+        }
+        catch (Exception ex)
+        {
+            CandidateCard.CandidateStatus.Text = ModelDownloadStatus.Text = $"本次可使用所选路径，下次需重新选择。{LimitText(ex.Message, 120)}";
+            return false;
+        }
     }
 
     private void InvalidateModelInspection()

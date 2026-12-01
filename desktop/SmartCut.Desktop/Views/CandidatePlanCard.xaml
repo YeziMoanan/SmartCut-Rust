@@ -7,12 +7,12 @@
             <TextBlock Text="首句、未知区间及手工保护内容优先保留。双击候选可复核源时间。" TextWrapping="Wrap" FontSize="11" Foreground="#606875" Margin="0,4,0,7" />
             <ComboBox x:Name="RankingMode" SelectedIndex="0" AutomationProperties.Name="语句优先级" Margin="0,0,0,6">
                 <ComboBoxItem Content="按源时间" Tag="rule"/>
-                <ComboBoxItem Content="本地 Qwen · GGUF" Tag="local"/>
-                <ComboBoxItem Content="OpenAI 兼容接口" Tag="openai"/>
-                <ComboBoxItem Content="Claude Messages" Tag="claude"/>
-                <ComboBoxItem Content="Gemini generateContent" Tag="gemini"/>
+                <ComboBoxItem Content="本地模型文件 · GGUF" Tag="local"/>
+                <ComboBoxItem Content="AI 模型服务" Tag="service"/>
                 <ComboBoxItem Content="我的剪辑偏好" Tag="preference"/>
             </ComboBox>
+            <Button x:Name="ManageServices" Content="配置 AI 模型服务…" Style="{StaticResource ActionButton}" HorizontalAlignment="Left" Padding="8,5" Margin="0,0,0,6"/>
+            <TextBlock x:Name="ActiveService" Visibility="Collapsed" TextWrapping="Wrap" FontSize="12" Foreground="#476184" Margin="0,0,0,7"/>
             <Expander Header="训练我的剪辑偏好" x:Name="PreferencePanel" Margin="0,0,0,7">
                 <StackPanel Margin="0,4,0,0">
                     <TextBlock Text="在转写表选中已复核的句子，标记你希望保留或移除的内容。" TextWrapping="Wrap"/>
@@ -33,16 +33,12 @@
             </Expander>
             <StackPanel x:Name="RankingSettings" Visibility="Collapsed" Margin="0,0,0,6">
                 <StackPanel x:Name="LocalRankSettings">
-                    <TextBlock Text="GGUF 模型目录"/>
+                    <TextBlock Text="GGUF 模型文件或目录"/>
                     <DockPanel><Button DockPanel.Dock="Right" x:Name="BrowseRankModel" Content="选择…" Style="{StaticResource ActionButton}" Padding="6,3"/>
                         <TextBox x:Name="RankModelDir" Style="{StaticResource Field}" AutomationProperties.Name="GGUF 模型目录"/>
                     </DockPanel>
                 </StackPanel>
-                <StackPanel x:Name="CloudRankSettings">
-                    <TextBlock Text="请求地址"/><TextBox x:Name="RankEndpoint" Style="{StaticResource Field}" AutomationProperties.Name="请求地址"/>
-                    <TextBlock Text="模型 ID"/><TextBox x:Name="RankModelId" Style="{StaticResource Field}" AutomationProperties.Name="模型 ID"/>
-                    <TextBlock Text="API Key（仅本次请求）"/><PasswordBox x:Name="RankKey" Padding="7" AutomationProperties.Name="一次性 API Key"/>
-                </StackPanel>
+
                 <TextBlock Text="排序用 Python 解释器"/>
                 <TextBox x:Name="RankPython" Text="python" Style="{StaticResource Field}" AutomationProperties.Name="排序用 Python 解释器"/>
             </StackPanel>

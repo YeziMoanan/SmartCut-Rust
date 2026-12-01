@@ -131,6 +131,12 @@ v3 增加可空字段 `analysisAudioStreamIndex`。桌面默认将第一条音�
 
 CLI 协议升级规则：新增字段保持可选；改变字段意义或时间单位时提升 schema 主版本，并由桌面显式拒绝不兼容版本。
 
+## AI 模型服务
+
+使用 `model-service --action list --provider ID --endpoint URL --json` 获取 `models` 数组，`--action test --model MODEL` 用一条固定示例验证分级。可选服务 ID 为 `deepseek`、`glm`、`openai`、`responses`、`compatible`、`claude`、`gemini`、`ollama`、`lmstudio`。CLI 从本次进程的 `SMARTCUT_RANK_API_KEY` 读取可选凭据。生成候选仍用 `suggest-plan` 与原句数组，服务排序须带 `consent: true`。服务调用无需 Python。
+
+使用 `inspect-asr-model --inspect-hub LINK --json` 读取文件信息。确认后将返回的固定 `url`、`bytes`、`sha256` 分别传给 `--prepare-hub`、`--bytes`、`--sha256`，并用 `--directory` 指定保存位置。成功返回校验通过的文件路径。[模型使用指南](AI模型接入.md)
+
 ## 声音区间
 
 运行 `analyze-audio --input FILE --stream-index N [--threshold-db -45] [--minimum-ms 500] [--ffmpeg PATH] [--ffprobe PATH] --json`。参数 N 是全局音轨索引。返回 `analysis`，含 `streamIndex`、源时长 `durationMs`、`thresholdDb`、`minimumMs` 和 `intervals`；每个区间是左闭右开的源时间 `{startMs,endMs,kind}`，`kind` 为 `silence` 或 `activity`。可通过 stdin 发送一行 `cancel`。

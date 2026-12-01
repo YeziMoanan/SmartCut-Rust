@@ -18,8 +18,8 @@ public partial class MainWindow
     private sealed record CandidateWrite(KeepDto[] Keep, CutReview? Review);
     private CutReview? _appliedEvidence, _undoEvidence, _candidateEvidence;
     private static string ProviderName(string provider) => provider switch {
-        "preference" => "我的剪辑偏好", "local" => "本地模型", "openai" => "OpenAI 兼容接口",
-        "claude" => "Claude", "gemini" => "Gemini", _ => "按源时间"
+        "preference" => "我的剪辑偏好", "local" => "本地 GGUF", "rule" => "按源时间",
+        _ => ModelPreset.Label(provider)
     };
 
     private static CutReview FreezeEvidence(string job, string source, uint? track, string provider,

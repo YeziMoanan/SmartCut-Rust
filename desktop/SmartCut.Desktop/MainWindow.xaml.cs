@@ -1125,6 +1125,9 @@ public partial class MainWindow : Window
                 FfprobePathBox.Text = FindConfiguredToolPath(root, "ffprobe") ?? string.Empty;
                 if (_readingInitialTools && FindPropertyByName(root, "rankPythonPath") is { ValueKind: JsonValueKind.String } rankPython)
                     CandidateCard.RankPython.Text = rankPython.GetString();
+                if (_readingInitialTools && string.IsNullOrWhiteSpace(CandidateCard.RankModelDir.Text) &&
+                    FindPropertyByName(root, "rankModelPath") is { ValueKind: JsonValueKind.String } rankModel)
+                    CandidateCard.RankModelDir.Text = rankModel.GetString();
                 await RestoreAsrSettingsAsync(configRevision);
             }
             var hasFfmpeg = ToolResponds(root, "ffmpeg");

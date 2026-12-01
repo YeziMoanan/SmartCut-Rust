@@ -6,6 +6,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
+#[path = "model_service.rs"]
+pub(crate) mod model_service;
 #[path = "preference.rs"]
 mod preference;
 #[path = "scenes.rs"]
@@ -66,10 +68,9 @@ fn rank(input: Ranking, count: usize, python: &str) -> Result<Ranked> {
     if input.provider == "preference" {
         return preference::rank(&input.segments);
     }
-    ensure!(
-        input.provider == "local" || input.consent,
-        "需要确认远端服务的地址和本次发送内容"
-    );
+    if input.provider != "local" {
+        return model_service::rank(input);
+    }
     let mut files = ai::TemporaryFiles::new(vec![]);
     let request = files.reserve("smartcut-ranking", "json")?;
     let worker = files.reserve("smartcut-ranking", "py")?;
@@ -77,6 +78,7 @@ fn rank(input: Ranking, count: usize, python: &str) -> Result<Ranked> {
     fs::write(&worker, include_bytes!("../../../ai-worker/rank.py"))?;
     fs::write(&request, serde_json::to_vec(&input)?)?;
     let mut process = Command::new(python);
+    process.env_remove("SMARTCUT_RANK_API_KEY");
     process
         .args(["-I", "-X", "utf8"])
         .arg(worker)

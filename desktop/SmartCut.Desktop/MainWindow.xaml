@@ -334,6 +334,16 @@
                                         <Button x:Name="PrepareRankButton" Content="下载排序模型…" Tag="rank-selected" Click="PrepareModel_Click" Style="{StaticResource ActionButton}" Padding="8,5"/>
                                         <Button Content="校验已有模型…" Tag="rank-existing" Click="PrepareModel_Click" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0"/>
                                     </WrapPanel>
+                                    <Expander Header="从模型链接下载 GGUF" Margin="0,6,0,0">
+                                        <StackPanel Margin="0,4,0,0">
+                                            <TextBlock Text="粘贴 Hugging Face 或 HF 镜像站上的公开单文件 GGUF 链接。"
+                                                       TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource Muted}"/>
+                                            <TextBox x:Name="HubFileLink" Style="{StaticResource Field}" MaxLength="2048" Margin="0,4"
+                                                     AutomationProperties.Name="GGUF 模型文件链接" />
+                                            <Button x:Name="PrepareHubButton" Content="检查并下载…" Click="PrepareHub_Click"
+                                                    HorizontalAlignment="Left" Style="{StaticResource ActionButton}" Padding="8,5"/>
+                                        </StackPanel>
+                                    </Expander>
                                     <TextBlock x:Name="ModelDownloadStatus" TextWrapping="Wrap" FontSize="10" Foreground="{StaticResource Ink}" AutomationProperties.LiveSetting="Polite" />
                                 </StackPanel>
                             </Border>

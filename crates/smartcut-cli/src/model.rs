@@ -107,6 +107,21 @@ fn inspect_directory(path: &Path) -> Result<Inspection> {
 }
 
 pub(crate) fn inspect(options: &BTreeMap<String, String>) -> Result<()> {
+    if let Some(value) = options.get("remember-rank") {
+        let path = Path::new(value);
+        ensure!(path.is_absolute(), "请使用 GGUF 文件或模型目录的绝对路径。");
+        let single = path.is_file()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        ensure!(single || path.is_dir(), "所选 GGUF 文件或目录不存在。");
+        crate::store()?.set_setting("rank_model_path", value)?;
+        println!("{}", serde_json::json!({"ok":true}));
+        return Ok(());
+    }
+    if options.contains_key("inspect-hub") || options.contains_key("prepare-hub") {
+        return download::hub_command(options);
+    }
     if options.contains_key("rank-catalog") {
         return download::list_ranking();
     }

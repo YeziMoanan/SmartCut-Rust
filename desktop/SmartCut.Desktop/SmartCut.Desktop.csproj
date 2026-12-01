@@ -9,6 +9,7 @@
     <RootNamespace>SmartCut.Desktop</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="DesktopLayout" />
     <Content Include="../../installer/Setup-SmartCut*.ps1;../../installer/environment-pins.json;../../installer/smartcut-*-win-x64.json"
              Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

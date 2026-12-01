@@ -39,7 +39,18 @@ impl CutReview {
             || (plan.time_base.numerator, plan.time_base.denominator) != (1, 1000)
             || !matches!(
                 self.provider.as_str(),
-                "rule" | "preference" | "local" | "openai" | "gemini" | "claude"
+                "rule"
+                    | "preference"
+                    | "local"
+                    | "openai"
+                    | "responses"
+                    | "deepseek"
+                    | "glm"
+                    | "compatible"
+                    | "ollama"
+                    | "lmstudio"
+                    | "gemini"
+                    | "claude"
             )
             || !(15..=100).contains(&self.target_percent)
             || self.target_ms

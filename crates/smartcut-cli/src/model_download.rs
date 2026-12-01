@@ -1,10 +1,13 @@
 use crate::{ai, media, option};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
+#[path = "model_hub.rs"]
+mod hub;
+pub(super) use hub::command as hub_command;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     process::Command,
     sync::mpsc::{self, Receiver},
@@ -48,6 +51,8 @@ struct Profile<'a> {
     id: &'a str,
     base: &'a str,
     files: &'a [(&'a str, u64, &'a str)],
+    // A Hub link may include encoded characters or nested folders.
+    single_file_url: Option<&'a str>,
 }
 
 const RANK_IDS: [&str; 4] = ["qwen-0.5b", "qwen-4b", "qwen-8b", "qwen-14b"];
@@ -55,16 +60,19 @@ const RANK_IDS: [&str; 4] = ["qwen-0.5b", "qwen-4b", "qwen-8b", "qwen-14b"];
 fn profile(id: &str) -> Result<Profile<'static>> {
     let profile = match id {
         "large-v3" => Profile {
+            single_file_url: None,
             id: "faster-whisper-large-v3-edaa852e",
             base: "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/edaa852ec7e145841d8ffdb056a99866b5f0a478",
             files: ASR,
         },
         "qwen-0.5b" => Profile {
+            single_file_url: None,
             id: "qwen2.5-0.5b-q4km-9217f5db",
             base: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67",
             files: QWEN,
         },
         "qwen-4b" => Profile {
+            single_file_url: None,
             id: "qwen3-4b-instruct-2507-q4km-4edb920b",
             base: "https://huggingface.co/lmstudio-community/Qwen3-4B-Instruct-2507-GGUF/resolve/4edb920b6f14e3b9284d4502a6485103d72cde05",
             files: &[(
@@ -74,6 +82,7 @@ fn profile(id: &str) -> Result<Profile<'static>> {
             )],
         },
         "qwen-8b" => Profile {
+            single_file_url: None,
             id: "qwen3-8b-q4km-7c41481f",
             base: "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/7c41481f57cb95916b40956ab2f0b139b296d974",
             files: &[(
@@ -83,6 +92,7 @@ fn profile(id: &str) -> Result<Profile<'static>> {
             )],
         },
         "qwen-14b" => Profile {
+            single_file_url: None,
             id: "qwen3-14b-q4km-530227a7",
             base: "https://huggingface.co/Qwen/Qwen3-14B-GGUF/resolve/530227a7d994db8eca5ab5ced2fb692b614357fd",
             files: &[(
@@ -131,6 +141,7 @@ fn fetch(url: &str, path: &Path, size: u64, cancel: &Receiver<()>) -> Result<()>
         "-q",
         "--fail",
         "--location",
+        "--globoff",
         "--silent",
         "--show-error",
         "--proto",
@@ -183,7 +194,13 @@ fn transfer(
             println!("{}", json!({"event":"modelProgress","stage":"download","file":name,"completedBytes":done + current,"totalBytes":total}));
             if receiver.recv_timeout(Duration::from_millis(650)) != Err(mpsc::RecvTimeoutError::Timeout) { break; }
         });
-        let result = fetch(&format!("{}/{name}", profile.base), path, size, cancel);
+        let default_url = format!("{}/{name}", profile.base);
+        let result = fetch(
+            profile.single_file_url.unwrap_or(&default_url),
+            path,
+            size,
+            cancel,
+        );
         drop(finished);
         result
     })
@@ -235,6 +252,18 @@ fn check_single_gguf(directory: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_custom_header(profile: &Profile<'_>, path: &Path) -> Result<()> {
+    if profile.single_file_url.is_some() {
+        let mut header = [0; 4];
+        File::open(path)?.read_exact(&mut header)?;
+        ensure!(
+            &header == b"GGUF",
+            "模型文件缺少 GGUF 标记。请选择文本指令模型的完整权重文件。"
+        );
+    }
+    Ok(())
+}
+
 fn prepare(root: &Path, profile: &Profile<'_>, cancel: &Receiver<()>) -> Result<(PathBuf, bool)> {
     ensure!(root.is_dir(), "请选择已经存在的模型父目录");
     let target = root.join(profile.id);
@@ -261,6 +290,7 @@ fn prepare(root: &Path, profile: &Profile<'_>, cancel: &Receiver<()>) -> Result<
                 verify(&target.join(name), size, hash, cancel)?,
                 "现有模型的 {name} 校验失败。请选择其他父目录或手工移开现有目录。"
             );
+            check_custom_header(profile, &target.join(name))?;
         }
         return Ok((target, true));
     }
@@ -305,6 +335,7 @@ fn prepare(root: &Path, profile: &Profile<'_>, cancel: &Receiver<()>) -> Result<
             }
             bail!("{name} 长度或 SHA-256 校验失败。已移除损坏的临时文件，可重新下载。");
         }
+        check_custom_header(profile, &path)?;
         File::options()
             .read(true)
             .write(true)
@@ -408,6 +439,7 @@ mod tests {
             "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721",
         )];
         let profile = Profile {
+            single_file_url: None,
             id: "fixture",
             base: &base,
             files: &files,

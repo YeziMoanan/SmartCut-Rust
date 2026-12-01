@@ -53,7 +53,8 @@ public sealed class CliClient
         startInfo.ArgumentList.Add("pipe");
         startInfo.ArgumentList.Add("--name");
         startInfo.ArgumentList.Add(name);
-        if (rankingApiKey is not null)
+        startInfo.Environment.Remove("SMARTCUT_RANK_API_KEY");
+        if (!string.IsNullOrEmpty(rankingApiKey))
             startInfo.Environment["SMARTCUT_RANK_API_KEY"] = rankingApiKey;
 
         using var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
