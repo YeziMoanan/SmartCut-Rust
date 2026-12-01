@@ -12,6 +12,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.0
@@ -20,14 +21,41 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.301
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Lint Rust workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test Rust workspace
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Build WPF application
         run: dotnet build desktop/SmartCut.Desktop/SmartCut.Desktop.csproj -c Release
+      - name: Build desktop CLI and Premiere bridge
+        run: cargo build --locked --workspace
+      - name: Provision verified external FFmpeg tools for tests
+        shell: pwsh
+        run: ./scripts/ci-media.ps1
+      - name: Check decoded media, separate tracks, captions and cancellation
+        run: python scripts/verify-media.py --cli target/debug/smartcut-cli.exe --report target/media-acceptance.json
+      - name: Test real selected-track sound evidence
+        run: cargo test --locked -p smartcut-cli real_multitrack_pcm_source_clock_and_cancellation -- --ignored
+      - name: Exercise persistent batch and subtitle delivery
+        run: python scripts/verify-queue.py --cli target/debug/smartcut-cli.exe
+      - name: Check desktop pipe handshake
+        shell: pwsh
+        run: ./scripts/verify-pipe.ps1
+      - name: Test Premiere panel with host fixtures
+        run: node --test premiere/tests/host.test.js
+      - uses: actions/upload-artifact@v4
+        with:
+          name: media-acceptance
+          path: target/media-acceptance.json
+          if-no-files-found: error
 
   asr-worker:
     runs-on: windows-latest
