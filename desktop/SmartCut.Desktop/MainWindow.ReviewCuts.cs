@@ -113,6 +113,10 @@ public partial class MainWindow
     private void ShowPlanPlayer(string source, ReviewRange[] ranges)
     {
         var layout = new DockPanel { Margin=new Thickness(16) };
+        if (ContinuousTrackBox.SelectedItem is ContinuousOption { Stream: not null }) {
+            var note = new TextBlock { Text="源片段预演按剪点跳转。连续背景轨请在导出的 MP4 或 WAV 中试听。", TextWrapping=TextWrapping.Wrap };
+            DockPanel.SetDock(note,Dock.Top); layout.Children.Add(note);
+        }
         var list = new ListBox { ItemsSource=ranges, DisplayMemberPath="Label", MaxHeight=145, Margin=new Thickness(0,8,0,0) };
         DockPanel.SetDock(list,Dock.Bottom); layout.Children.Add(list);
         var clock = new TextBlock { Margin=new Thickness(0,8,0,2) };

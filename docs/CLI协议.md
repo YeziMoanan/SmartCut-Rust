@@ -79,9 +79,11 @@ $asrPython = (Resolve-Path '.\.venv-asr\Scripts\python.exe').Path
 
 成功响应中 `suggestion.keep` 为按源时间排序、合并相邻片段后的候选区间。摘要含 `sourceMs`、`effectiveMs`、`targetPercent`、`targetMs`、`actualMs`、`protectedMs` 和可向用户显示的 `reason`。上例目标分母为 8000 ms、目标为 1200 ms，但因首句、未知内容和人工保护已占 7000 ms，结果保留 7000 ms。命令只计算候选，桌面点击应用后才写入草稿。
 
-## 剪辑计划 schema 3
+## 剪辑计划 schema 1 至 4
 
-CLI 接受剪辑计划 schema 1、2 和 3。v2 增加 `outputAudioStreamIndices` 交付音轨选择字段。省略该字段或设置为 `null` 与旧版行为兼容，表示保留所有音轨；空数组表示不输出音频；非空数组按列出的 ffprobe 全局流索引和顺序输出。索引必须唯一且指向音频流，否则导出时会报错。桌面界面默认选中全部交付音轨。
+CLI 接受剪辑计划 schema 1 至 4。v2 增加 `outputAudioStreamIndices` 交付音轨选择字段。省略该字段或设置为 `null` 与旧版行为兼容，表示保留所有音轨。空数组表示不输出音频。非空数组按列出的 ffprobe 全局流索引和顺序输出。索引必须唯一且指向音频流，否则导出时会报错。桌面界面默认选中全部交付音轨。
+
+v4 可指定 `"continuousAudio": {"streamIndex": 2, "sourceStartMs": 1000}`。此轨从源时间 1 秒连续播放到成片末尾，其他轨按保留段剪切。起点必须位于素材内，所选流必须包含在交付音轨中。流的延迟和尾部空缺以静音补齐。省略字段时沿用同步硬切。后续分轨和混音直接使用已发布的 MP4，交付报告记录该成片的冻结修订和连续轨时钟。
 
 可选 `locked` 与 `keep` 同为秒区间数组。省略时为空，非空锁定段必须由保留段完整覆盖。
 

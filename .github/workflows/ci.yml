@@ -48,6 +48,8 @@ jobs:
         run: cargo test --locked -p smartcut-cli real_multitrack_pcm_source_clock_and_cancellation -- --ignored
       - name: Exercise persistent batch and subtitle delivery
         run: python scripts/verify-queue.py --cli target/debug/smartcut-cli.exe
+      - name: Check the frozen continuous source-audio clock
+        run: python scripts/verify-continuous-audio.py --cli target/debug/smartcut-cli.exe
       - name: Check legacy subtitle styles and timed subtitle bundles
         run: python scripts/verify-caption-styles.py --cli target/debug/smartcut-cli.exe
       - name: Reconcile interrupted publications and concurrent revisions

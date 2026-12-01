@@ -107,11 +107,11 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
     let cancel = media::cancellation_receiver();
     let source = verified_file(&records[index], &cancel)?;
     let (input, duration) = media::probe_file(&source, &ffprobe)?;
+    let frozen = database.artifact_plan(records[index].id)?;
     let mut transition_filters = Vec::new();
     let mut seam_times = Vec::new();
     if fade {
-        let plan = database
-            .artifact_plan(records[index].id)?
+        let plan = frozen.as_ref()
             .context("这个成片没有冻结的切点记录。请重新导出 MP4 后设置转场。")?;
         let mut clock = 0.0;
         for pair in plan.keep.windows(2) {
@@ -279,7 +279,7 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
             fs::remove_file(work.0.join("delivery.ffgraph"))?;
         }
     }
-    let manifest = json!({"schemaVersion":1,"jobId":job,"sourceSha256":records[index].sha256,"durationSeconds":duration,"sourceAudioTracks":tracks,"bgm":bgm.is_some(),"bgmDb":gain,"normalized":normalize,"burnedSubtitles":burn,"fadeSeamsSeconds":seam_times,"files":files});
+    let manifest = json!({"schemaVersion":1,"jobId":job,"sourceSha256":records[index].sha256,"planRevision":frozen.as_ref().map(|p|p.revision),"continuousAudio":frozen.as_ref().and_then(|p|p.continuous_audio),"durationSeconds":duration,"sourceAudioTracks":tracks,"bgm":bgm.is_some(),"bgmDb":gain,"normalized":normalize,"burnedSubtitles":burn,"fadeSeamsSeconds":seam_times,"files":files});
     fs::write(
         work.0.join("delivery.json"),
         serde_json::to_vec_pretty(&manifest)?,

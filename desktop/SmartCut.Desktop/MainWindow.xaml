@@ -279,6 +279,13 @@
                                     </Border>
                                 </DataTemplate></ItemsControl.ItemTemplate>
                             </ItemsControl>
+                            <TextBlock Text="连续背景轨" Style="{StaticResource SectionLabel}" Margin="0,8,0,4" />
+                            <ComboBox x:Name="ContinuousTrackBox" DisplayMemberPath="Label" AutomationProperties.Name="连续播放的源音轨" SelectionChanged="ContinuousTrack_Changed"/>
+                            <DockPanel Margin="0,4,0,0">
+                                <TextBlock Text="源起点（秒）" VerticalAlignment="Center" FontSize="10" Margin="0,0,8,0"/>
+                                <TextBox x:Name="ContinuousStartBox" Text="0" IsEnabled="False" AutomationProperties.Name="背景轨源起点秒" LostFocus="ContinuousStart_Changed"/>
+                            </DockPanel>
+                            <TextBlock Text="背景轨从源起点连续播放至成片末尾，超出录音的部分补静音。" TextWrapping="Wrap" FontSize="9" Foreground="#858B98" Margin="0,4,0,0"/>
                             <TextBlock Text="本地语音识别" Style="{StaticResource SectionLabel}" Margin="0,12,0,5" />
                             <TextBlock Text="选择本地语音模型和已安装 faster-whisper 的 Python。" TextWrapping="Wrap" FontSize="9" Foreground="#858B98" />
                             <Grid Margin="0,7,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>

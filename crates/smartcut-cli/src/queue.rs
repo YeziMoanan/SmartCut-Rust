@@ -65,6 +65,7 @@ fn full_plan(options: &Options) -> Result<EditPlan> {
         locked: vec![],
         output_audio_stream_indices: None,
         analysis_audio_stream_index: None,
+        continuous_audio: None,
     };
     to_core_plan(&request)
 }
