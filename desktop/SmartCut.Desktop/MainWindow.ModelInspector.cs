@@ -14,11 +14,44 @@ public partial class MainWindow
     private int _modelPathVersion;
     private bool _preparingModel;
 
+    private sealed record RankTier(string Id, string Label, string Details);
+    private async void RankTier_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (RankTierBox.Items.Count != 0) return;
+        try
+        {
+            var response = await RunCliAsync(["inspect-asr-model", "--rank-catalog", "true"], CancellationToken.None);
+            using var doc = ParseLastJson(response);
+            if (doc == null || response.ExitCode != 0) throw new InvalidDataException("无法读取排序模型目录。");
+            var tiers = doc.RootElement.GetProperty("profiles").EnumerateArray().Select(row =>
+            {
+                var id = row.GetProperty("id").GetString()!;
+                var bytes = row.GetProperty("bytes").GetUInt64();
+                var revision = row.GetProperty("revision").GetString()!;
+                return new RankTier(id, $"{id[5..].ToUpperInvariant()} · {FormatModelBytes(bytes)}", $"{row.GetProperty("file")}\n{bytes:N0} 字节 · {row.GetProperty("format")} · 修订 {revision}");
+            }).ToArray();
+            RankTierBox.ItemsSource = tiers;
+            RankTierBox.SelectedIndex = 0;
+        }
+        catch (Exception ex) { ModelDownloadStatus.Text = ex.Message; }
+    }
+
+    private void RankTier_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (RankTierBox.SelectedItem is RankTier tier) RankTierInfo.Text = tier.Details;
+    }
+
     private async void PrepareModel_Click(object sender, RoutedEventArgs e)
     {
         if (_modelInspection is not null || _isClosing || _closePending ||
             sender is not System.Windows.Controls.Button { Tag: string profile }) return;
-        var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择模型父目录（再次选择同一目录可续传）" };
+        bool existing = profile == "rank-existing";
+        if (profile is "rank-selected" or "rank-existing")
+        {
+            if (RankTierBox.SelectedItem is not RankTier tier) { ModelDownloadStatus.Text = "请先选择排序模型档位。"; return; }
+            profile = tier.Id;
+        }
+        var dialog = new Microsoft.Win32.OpenFolderDialog { Title = existing ? "选择直接包含所选 GGUF 的目录" : "选择模型父目录（再次选择同一目录可续传）" };
         if (dialog.ShowDialog(this) != true) return;
         using var session = new CancellationTokenSource();
         _preparingModel = true;
@@ -26,7 +59,7 @@ public partial class MainWindow
         UpdateTranscriptionControls();
         try
         {
-            _modelInspectionTask = PrepareModelAsync(profile, dialog.FolderName, session);
+            _modelInspectionTask = PrepareModelAsync(profile, dialog.FolderName, session, existing);
             await _modelInspectionTask;
         }
         finally
@@ -44,14 +77,14 @@ public partial class MainWindow
         PauseModelButton.IsEnabled = false;
     }
 
-    private async Task PrepareModelAsync(string profile, string directory, CancellationTokenSource session)
+    private async Task PrepareModelAsync(string profile, string directory, CancellationTokenSource session, bool existing)
     {
         var token = session.Token;
         try
         {
             await Task.Yield();
             ModelDownloadStatus.Text = "正在检查下载目录…";
-            var response = await RunCliAsync(["inspect-asr-model", "--prepare", profile, "--directory", directory, "--json"], token, line =>
+            var response = await RunCliAsync(["inspect-asr-model", existing ? "--verify-rank" : "--prepare", profile, "--directory", directory, "--json"], token, line =>
             {
                 if (!ReferenceEquals(_modelInspection, session) || token.IsCancellationRequested || _isClosing || _closePending) return;
                 try

@@ -5,7 +5,21 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
-from rank import rank_remote
+from pathlib import Path
+from rank import ASSISTANT, assistant_suffix, rank_remote
+
+
+class LocalTemplateTests(unittest.TestCase):
+    def test_publisher_templates_choose_non_thinking_generation_prompt(self):
+        template = "<|im_start|> … <|im_end|>"
+        q3 = {"general.architecture": "qwen3", "tokenizer.chat_template": template}
+        self.assertEqual(assistant_suffix(q3, Path("Qwen3-4B-Instruct-2507-Q4_K_M.gguf")), ASSISTANT)
+        for size in (8, 14):
+            file = Path(f"Qwen3-{size}B-Q4_K_M.gguf")
+            with self.assertRaises(ValueError): assistant_suffix(q3, file)
+            self.assertEqual(assistant_suffix({**q3, "tokenizer.chat_template": template+" enable_thinking"}, file),
+                             ASSISTANT+"<think>\n\n</think>\n\n")
+        with self.assertRaises(ValueError): assistant_suffix(q3, Path("unsupported.gguf"))
 
 
 class RemoteRankingTests(unittest.TestCase):

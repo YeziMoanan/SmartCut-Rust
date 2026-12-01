@@ -50,6 +50,66 @@ struct Profile<'a> {
     files: &'a [(&'a str, u64, &'a str)],
 }
 
+const RANK_IDS: [&str; 4] = ["qwen-0.5b", "qwen-4b", "qwen-8b", "qwen-14b"];
+
+fn profile(id: &str) -> Result<Profile<'static>> {
+    let profile = match id {
+        "large-v3" => Profile {
+            id: "faster-whisper-large-v3-edaa852e",
+            base: "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/edaa852ec7e145841d8ffdb056a99866b5f0a478",
+            files: ASR,
+        },
+        "qwen-0.5b" => Profile {
+            id: "qwen2.5-0.5b-q4km-9217f5db",
+            base: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67",
+            files: QWEN,
+        },
+        "qwen-4b" => Profile {
+            id: "qwen3-4b-instruct-2507-q4km-4edb920b",
+            base: "https://huggingface.co/lmstudio-community/Qwen3-4B-Instruct-2507-GGUF/resolve/4edb920b6f14e3b9284d4502a6485103d72cde05",
+            files: &[(
+                "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+                2497280448,
+                "8cdb57cbb880d313736a9bc4e3d3d2485f145b5e19cf33783746e753e82641fc",
+            )],
+        },
+        "qwen-8b" => Profile {
+            id: "qwen3-8b-q4km-7c41481f",
+            base: "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/7c41481f57cb95916b40956ab2f0b139b296d974",
+            files: &[(
+                "Qwen3-8B-Q4_K_M.gguf",
+                5027783488,
+                "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
+            )],
+        },
+        "qwen-14b" => Profile {
+            id: "qwen3-14b-q4km-530227a7",
+            base: "https://huggingface.co/Qwen/Qwen3-14B-GGUF/resolve/530227a7d994db8eca5ab5ced2fb692b614357fd",
+            files: &[(
+                "Qwen3-14B-Q4_K_M.gguf",
+                9001752960,
+                "500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0",
+            )],
+        },
+        _ => bail!("未知档位，可选择 large-v3、qwen-0.5b、qwen-4b、qwen-8b 或 qwen-14b"),
+    };
+    Ok(profile)
+}
+
+pub(super) fn list_ranking() -> Result<()> {
+    let mut rows = Vec::new();
+    for id in RANK_IDS {
+        let entry = profile(id)?;
+        let (name, bytes, sha) = entry.files[0];
+        rows.push(
+            json!({"id":id,"file":name,"format":"GGUF Q4_K_M","bytes":bytes,"sha256":sha,
+            "revision":entry.base.rsplit('/').next(),"url":format!("{}/{name}",entry.base)}),
+        );
+    }
+    println!("{}", json!({"ok":true,"profiles":rows}));
+    Ok(())
+}
+
 fn regular_size(path: &Path) -> Result<u64> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_file() => Ok(meta.len()),
@@ -155,6 +215,26 @@ fn verify(path: &Path, size: u64, hash: &str, cancel: &Receiver<()>) -> Result<b
     Ok(media::sha256_file(path, cancel, 0, 0)? == hash)
 }
 
+fn check_single_gguf(directory: &Path, name: &str) -> Result<()> {
+    let mut found = false;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        {
+            ensure!(
+                !found && entry.file_name() == std::ffi::OsStr::new(name),
+                "请选择只含所选档位单个 GGUF 的目录，文件名须与清单一致"
+            );
+            found = true;
+        }
+    }
+    ensure!(found, "模型目录缺少 {name}");
+    Ok(())
+}
+
 fn prepare(root: &Path, profile: &Profile<'_>, cancel: &Receiver<()>) -> Result<(PathBuf, bool)> {
     ensure!(root.is_dir(), "请选择已经存在的模型父目录");
     let target = root.join(profile.id);
@@ -171,6 +251,11 @@ fn prepare(root: &Path, profile: &Profile<'_>, cancel: &Receiver<()>) -> Result<
         .context("同一目录已有模型准备任务，或磁盘不支持文件锁")?;
     if target.try_exists()? {
         regular_dir(&target)?;
+        if let [(name, _, _)] = profile.files
+            && name.ends_with(".gguf")
+        {
+            check_single_gguf(&target, name)?;
+        }
         for &(name, size, hash) in profile.files {
             ensure!(
                 verify(&target.join(name), size, hash, cancel)?,
@@ -236,19 +321,29 @@ fn prepare(root: &Path, profile: &Profile<'_>, cancel: &Receiver<()>) -> Result<
 }
 
 pub(super) fn command(options: &BTreeMap<String, String>) -> Result<()> {
-    let profile = match option(options, "prepare")? {
-        "large-v3" => Profile {
-            id: "faster-whisper-large-v3-edaa852e",
-            base: "https://huggingface.co/Systran/faster-whisper-large-v3/resolve/edaa852ec7e145841d8ffdb056a99866b5f0a478",
-            files: ASR,
-        },
-        "qwen-0.5b" => Profile {
-            id: "qwen2.5-0.5b-q4km-9217f5db",
-            base: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67",
-            files: QWEN,
-        },
-        _ => bail!("未知模型。可用 large-v3 或 qwen-0.5b"),
-    };
+    if let Some(id) = options.get("verify-rank") {
+        ensure!(RANK_IDS.contains(&id.as_str()), "未知排序模型档位");
+        let profile = profile(id)?;
+        let directory = Path::new(option(options, "directory")?);
+        regular_dir(directory)?;
+        let (name, bytes, sha) = profile.files[0];
+        check_single_gguf(directory, name)?;
+        ensure!(
+            verify(
+                &directory.join(name),
+                bytes,
+                sha,
+                &ai::cancellation_receiver()
+            )?,
+            "文件大小或 SHA-256 与所选档位清单不符"
+        );
+        println!(
+            "{}",
+            json!({"ok":true,"directory":directory,"profile":id,"bytes":bytes,"sha256":sha})
+        );
+        return Ok(());
+    }
+    let profile = profile(option(options, "prepare")?)?;
     let root = PathBuf::from(option(options, "directory")?);
     let (directory, reused) = prepare(&root, &profile, &ai::cancellation_receiver())?;
     println!(
@@ -266,6 +361,35 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn each_ranking_tier_rejects_a_truncated_local_payload() {
+        let root = std::env::temp_dir().join(format!(
+            "smartcut-rank-tiers-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        for id in RANK_IDS {
+            let model = profile(id).unwrap();
+            let (name, size, hash) = model.files[0];
+            assert!(size > 400_000_000 && hash.len() == 64);
+            assert_eq!(model.base.rsplit('/').next().unwrap().len(), 40);
+            let file = root.join(name);
+            fs::write(&file, b"GGUFpartial").unwrap();
+            let options = BTreeMap::from([
+                ("verify-rank".into(), id.to_owned()),
+                ("directory".into(), root.to_string_lossy().into_owned()),
+            ]);
+            assert!(command(&options).is_err());
+            assert_eq!(fs::read(&file).unwrap(), b"GGUFpartial");
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn dropped_transfer_resumes_verifies_and_preserves_existing_content() {
         let root = std::env::temp_dir().join(format!(
             "smartcut model 下载-{}-{}",
@@ -279,7 +403,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let files = [(
-            "weights.bin",
+            "weights.gguf",
             6,
             "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721",
         )];
@@ -317,13 +441,17 @@ mod tests {
         assert!(prepare(&root, &profile, &cancel).is_err());
         assert!(!root.join("fixture").exists());
         assert_eq!(
-            fs::read(root.join(".smartcut-fixture.partial/weights.bin")).unwrap(),
+            fs::read(root.join(".smartcut-fixture.partial/weights.gguf")).unwrap(),
             b"abc"
         );
         assert!(!prepare(&root, &profile, &cancel).unwrap().1);
         server.join().unwrap();
         assert!(prepare(&root, &profile, &cancel).unwrap().1);
-        let file = root.join("fixture/weights.bin");
+        let extra = root.join("fixture/other.GGUF");
+        fs::write(&extra, b"other").unwrap();
+        assert!(prepare(&root, &profile, &cancel).is_err());
+        fs::remove_file(extra).unwrap();
+        let file = root.join("fixture/weights.gguf");
         fs::write(&file, b"broken").unwrap();
         assert!(prepare(&root, &profile, &cancel).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"broken");
@@ -334,7 +462,7 @@ mod tests {
                 .to_string()
                 .contains("SHA-256")
         );
-        assert!(!root.join(".smartcut-fixture.partial/weights.bin").exists());
+        assert!(!root.join(".smartcut-fixture.partial/weights.gguf").exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

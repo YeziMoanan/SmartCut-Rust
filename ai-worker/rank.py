@@ -1,4 +1,4 @@
-"""Bounded, offline sentence ranking using a single local Qwen2.5-Instruct GGUF."""
+"""Bounded, offline sentence ranking using a supported local Qwen GGUF."""
 import argparse
 from contextlib import closing
 import json
@@ -95,6 +95,23 @@ def order(segments, score):
             "reasons": [{"id": ident, "reason": REASONS[label]} for label, _, _, ident in rows]}
 
 
+def assistant_suffix(metadata, model_file):
+    name = metadata.get("general.name", "").lower()
+    arch = metadata.get("general.architecture")
+    if arch == "qwen2" and "instruct" in name and "2.5" in name:
+        return ASSISTANT
+    filename = model_file.name.lower()
+    template = metadata.get("tokenizer.chat_template", "")
+    check(arch == "qwen3" and "<|im_start|>" in template and "<|im_end|>" in template,
+          "请选择支持的 Qwen2.5-Instruct 或 Qwen3 单文件 GGUF。")
+    if filename == "qwen3-4b-instruct-2507-q4_k_m.gguf" and "enable_thinking" not in template:
+        return ASSISTANT
+    if filename in ("qwen3-8b-q4_k_m.gguf", "qwen3-14b-q4_k_m.gguf") and "enable_thinking" in template:
+        # This is the publisher's add_generation_prompt with enable_thinking=False.
+        return ASSISTANT + "<think>\n\n</think>\n\n"
+    raise ValueError("当前 GGUF 文件与支持的 Qwen3 指令模板不匹配，请核对所选档位和文件名。")
+
+
 def inference(model_file, segments):
     try:
         from importlib.metadata import version
@@ -106,12 +123,9 @@ def inference(model_file, segments):
     with closing(llama_cpp.Llama(model_path=os.path.abspath(model_file), n_ctx=CONTEXT, n_batch=256,
                          n_threads=threads, n_threads_batch=threads, n_gpu_layers=0,
                          seed=0, use_mmap=True, verbose=False)) as model:
-        name = model.metadata.get("general.name", "").lower()
-        check(model.metadata.get("general.architecture") == "qwen2" and "instruct" in name and "2.5" in name,
-              "请选择 Qwen2.5-Instruct 的单文件 GGUF；当前档不支持其他指令模板。")
         def tokenize(text, special=False):
             return model.tokenize(text.encode("utf-8"), add_bos=False, special=special)
-        prefix, suffix = tokenize(SYSTEM, True), tokenize(ASSISTANT, True)
+        prefix, suffix = tokenize(SYSTEM, True), tokenize(assistant_suffix(model.metadata, model_file), True)
         codewords = [tokenize(label) for label in LABELS]
         check(all(len(tokens) == 1 for tokens in codewords) and len({t[0] for t in codewords}) == 4,
               "当前分词器不支持 A/B/C/D 四档，请更换已验证的模型。")
@@ -219,7 +233,7 @@ def run(source, target):
         check(isinstance(path, str) and path and Path(path).is_absolute(),
               "modelDir 必须是本地 GGUF 模型目录的绝对路径。")
         directory = Path(path)
-        check(directory.is_dir(), "找不到模型目录，请选择已下载的 Qwen2.5-Instruct GGUF。")
+        check(directory.is_dir(), "找不到模型目录，请选择包含已下载的 Qwen GGUF 的目录。")
         check(not target.resolve().is_relative_to(directory.resolve()), "结果文件不能覆盖模型目录。")
         model_file = select_model(directory)
         ranked = inference(model_file, segments)

@@ -107,7 +107,10 @@ fn inspect_directory(path: &Path) -> Result<Inspection> {
 }
 
 pub(crate) fn inspect(options: &BTreeMap<String, String>) -> Result<()> {
-    if options.contains_key("prepare") {
+    if options.contains_key("rank-catalog") {
+        return download::list_ranking();
+    }
+    if options.contains_key("prepare") || options.contains_key("verify-rank") {
         return download::command(options);
     }
     let directory = option(options, "model-dir")?;

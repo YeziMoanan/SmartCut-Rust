@@ -310,8 +310,14 @@
                                     </WrapPanel>
                                     <WrapPanel Margin="0,6,0,0">
                                         <Button x:Name="PrepareAsrButton" Content="语音模型 · 3.09 GB" Tag="large-v3" Click="PrepareModel_Click" Style="{StaticResource ActionButton}" Padding="8,5" />
-                                        <Button x:Name="PrepareRankButton" Content="排序模型 · 491 MB" Tag="qwen-0.5b" Click="PrepareModel_Click" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" />
                                         <Button x:Name="PauseModelButton" Content="暂停下载" Click="PauseModel_Click" IsEnabled="False" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" />
+                                    </WrapPanel>
+                                    <ComboBox x:Name="RankTierBox" Loaded="RankTier_Loaded" SelectionChanged="RankTier_Changed"
+                                              Margin="0,8,0,0" AutomationProperties.Name="本地口播排序档位" DisplayMemberPath="Label"/>
+                                    <TextBlock x:Name="RankTierInfo" FontSize="10" TextWrapping="Wrap" Margin="0,4,0,4"/>
+                                    <WrapPanel>
+                                        <Button x:Name="PrepareRankButton" Content="下载排序模型…" Tag="rank-selected" Click="PrepareModel_Click" Style="{StaticResource ActionButton}" Padding="8,5"/>
+                                        <Button Content="校验已有模型…" Tag="rank-existing" Click="PrepareModel_Click" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0"/>
                                     </WrapPanel>
                                     <TextBlock x:Name="ModelDownloadStatus" TextWrapping="Wrap" FontSize="10" Foreground="{StaticResource Ink}" AutomationProperties.LiveSetting="Polite" />
                                 </StackPanel>
