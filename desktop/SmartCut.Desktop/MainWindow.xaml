@@ -274,7 +274,45 @@
                                     </Border>
                                 </DataTemplate></ItemsControl.ItemTemplate>
                             </ItemsControl>
+                            <TextBlock Text="本地语音识别" Style="{StaticResource SectionLabel}" Margin="0,12,0,5" />
+                            <TextBlock Text="选择本地语音模型和已安装 faster-whisper 的 Python。" TextWrapping="Wrap" FontSize="9" Foreground="#858B98" />
+                            <Grid Margin="0,7,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <TextBox x:Name="AsrModelPathBox" TextChanged="AsrConfig_TextChanged" AutomationProperties.Name="本地语音模型目录" Style="{StaticResource Field}" ToolTip="选择 faster-whisper 本地模型目录" />
+                                <Button x:Name="ChooseAsrModelButton" Grid.Column="1" Content="模型…" Style="{StaticResource ActionButton}" Padding="8,7" Margin="5,0,0,0" Click="ChooseAsrModel_Click" />
+                            </Grid>
+                            <Grid Margin="0,6,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <TextBox x:Name="AsrPythonPathBox" TextChanged="AsrConfig_TextChanged" AutomationProperties.Name="Python 解释器" Style="{StaticResource Field}" ToolTip="Python 解释器；默认 python" />
+                                <Button x:Name="ChooseAsrPythonButton" Grid.Column="1" Content="Python…" Style="{StaticResource ActionButton}" Padding="8,7" Margin="5,0,0,0" Click="ChooseAsrPython_Click" />
+                            </Grid>
+                            <WrapPanel Margin="0,7,0,0">
+                                <Button x:Name="SaveAsrConfigButton" Content="保存设置" Style="{StaticResource ActionButton}" Padding="8,5" Click="SaveAsrConfig_Click" />
+                                <Button x:Name="TranscribeButton" Content="转写分析轨" Style="{StaticResource PrimaryButton}" Padding="9,5" Margin="5,0,0,0" Click="Transcribe_Click" />
+                                <Button x:Name="CancelTranscriptionButton" Content="取消" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" IsEnabled="False" Click="CancelTranscription_Click" />
+                            </WrapPanel>
+                            <ProgressBar x:Name="TranscriptionProgress" Height="5" Margin="0,8,0,0" Minimum="0" Maximum="100" Value="0" Visibility="Collapsed" />
+                            <TextBlock x:Name="TranscriptionStatusText" Text="未开始转写" TextWrapping="Wrap" FontSize="9" Foreground="#78808D" Margin="0,5,0,0" />
                         </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}" Padding="14" Margin="0,0,0,12">
+                        <Grid>
+                            <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                            <TextBlock Text="转写证据" FontSize="14" FontWeight="Bold" />
+                            <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,8,0,6">
+                                <Button x:Name="AddTranscriptSubtitlesButton" Content="加入选中字幕" Style="{StaticResource ActionButton}" Padding="8,5" IsEnabled="False" Click="AddTranscriptSubtitles_Click" />
+                                <TextBlock x:Name="TranscriptCountText" Text="转写结果尚未载入" FontSize="9" Foreground="#858B98" VerticalAlignment="Center" Margin="8,0,0,0" />
+                            </StackPanel>
+                            <DataGrid x:Name="TranscriptsGrid" Grid.Row="2" AutomationProperties.Name="转写片段，双击或按 Enter 定位到源视频" MinHeight="90" MaxHeight="210"
+                                      IsReadOnly="True" SelectionMode="Extended" SelectionUnit="FullRow" AutoGenerateColumns="False"
+                                      SelectionChanged="TranscriptsGrid_SelectionChanged" MouseDoubleClick="TranscriptsGrid_MouseDoubleClick" PreviewKeyDown="TranscriptsGrid_PreviewKeyDown">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="入点" Binding="{Binding StartSeconds, StringFormat=F2}" Width="52" />
+                                    <DataGridTextColumn Header="出点" Binding="{Binding EndSeconds, StringFormat=F2}" Width="52" />
+                                    <DataGridTextColumn Header="识别内容" Binding="{Binding Text}" Width="*" />
+                                    <DataGridTextColumn Header="词" Binding="{Binding WordCount}" Width="34" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </Grid>
                     </Border>
 
                     <Border Style="{StaticResource Card}" Padding="14" Margin="0,0,0,12">

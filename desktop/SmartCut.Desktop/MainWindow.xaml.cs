@@ -30,7 +30,7 @@ public partial class MainWindow : Window
     };
 
     public ObservableCollection<KeepSegment> Keeps { get; } = [];
-    public ObservableCollection<SubtitleDraft> Subtitles { get; } = [];
+    public SubtitleCollection Subtitles { get; } = [];
     public ObservableCollection<AudioTrackDraft> AudioTracks { get; } = [];
 
     private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
@@ -69,6 +69,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         DataContext = this;
+        UpdateTranscriptionControls();
         _previewTimer.Tick += (_, _) => UpdatePreviewTime();
     }
 
@@ -80,16 +81,17 @@ public partial class MainWindow : Window
 
     private async void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        if (_isImporting)
+        if (_isImporting || (_restoringPlan && _activeTranscriptionTask is not { IsCompleted: false }))
         {
             e.Cancel = true;
-            SetStatus("正在读取素材，请等待导入完成后再关闭窗口。");
+            SetStatus("正在读取素材或草稿，请稍后再关闭窗口。");
             return;
         }
 
         if (_allowClose)
         {
             _isClosing = true;
+            await StopTranscriptionAsync();
             await StopPreviewAsync();
             return;
         }
@@ -116,6 +118,29 @@ public partial class MainWindow : Window
             {
                 _closePending = false;
                 Close();
+            }
+            return;
+        }
+
+        if (_activeTranscriptionTask is { IsCompleted: false } activeTranscription)
+        {
+            e.Cancel = true;
+            _closePending = true;
+            CancelTranscriptionButton.IsEnabled = false;
+            TranscriptionStatusText.Text = "正在取消转写并清理临时音频…";
+            _transcriptionCancellation?.Cancel();
+            try
+            {
+                await activeTranscription;
+            }
+            catch (Exception ex)
+            {
+                TranscriptionStatusText.Text = $"转写停止时遇到错误：{ex.Message}";
+            }
+            finally
+            {
+                _closePending = false;
+                if (!_allowClose) Close();
             }
             return;
         }
@@ -292,8 +317,13 @@ public partial class MainWindow : Window
             await ImportMediaAsync(dialog.FileName);
     }
 
-    private async Task<bool> ImportMediaAsync(string path)
+    private async Task<bool> ImportMediaAsync(string path, bool forRestore = false)
     {
+        if (_restoringPlan && !forRestore)
+        {
+            SetStatus("正在恢复草稿，恢复完成后可更换素材。");
+            return false;
+        }
         if (_isImporting)
         {
             SetStatus("正在读取另一份素材，请稍后再导入。");
@@ -321,6 +351,7 @@ public partial class MainWindow : Window
         SetStatus("正在读取媒体流…");
         try
         {
+            await StopTranscriptionAsync();
             await StopAudioPreviewAsync();
             var args = WithToolPaths(["probe", "--input", path, "--json"]);
             var result = await RunCliAsync(args, CancellationToken.None);
@@ -367,6 +398,7 @@ public partial class MainWindow : Window
             if (_durationSeconds > 0)
                 Keeps.Add(new KeepSegment { Number = 1, StartSeconds = 0, EndSeconds = _durationSeconds });
             Subtitles.Clear();
+            ClearTranscript("可选择分析轨并开始转写。");
             RefreshKeepSummary();
 
             OutputPathBox.Text = Path.Combine(outputDirectory, outputStem + ".mp4");
@@ -395,7 +427,7 @@ public partial class MainWindow : Window
         finally
         {
             _isImporting = false;
-            var editingEnabled = !_isClosing && _activeExportTask is not { IsCompleted: false };
+            var editingEnabled = !_isClosing && !_closePending && !_restoringPlan && _activeExportTask is not { IsCompleted: false };
             SetExportEditingEnabled(editingEnabled);
             ExportButton.IsEnabled = editingEnabled;
         }
@@ -569,12 +601,14 @@ public partial class MainWindow : Window
 
     private async void AudioTrack_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (_suppressAudioSelectionEvents) return;
         if (e.PropertyName == nameof(AudioTrackDraft.IsSelected))
             UpdateAudioTrackSelectionSummary();
 
         if (e.PropertyName == nameof(AudioTrackDraft.IsAnalysisSelected)
             && sender is AudioTrackDraft { IsAnalysisSelected: true } selectedTrack)
         {
+            ClearTranscript("已更换分析轨，可重新转写。");
             _suppressAudioSelectionEvents = true;
             try
             {
@@ -585,6 +619,7 @@ public partial class MainWindow : Window
             {
                 _suppressAudioSelectionEvents = false;
             }
+            await StopTranscriptionAsync();
             await StopAudioPreviewAsync();
         }
         else if (e.PropertyName == nameof(AudioTrackDraft.IsAnalysisSelected))
@@ -981,6 +1016,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        var configRevision = _asrConfigRevision;
         SetStatus("正在检查 FFmpeg 与 ffprobe…");
         try
         {
@@ -1005,6 +1041,7 @@ public partial class MainWindow : Window
             {
                 FfmpegPathBox.Text = FindConfiguredToolPath(root, "ffmpeg") ?? string.Empty;
                 FfprobePathBox.Text = FindConfiguredToolPath(root, "ffprobe") ?? string.Empty;
+                await RestoreAsrSettingsAsync(configRevision);
             }
             var hasFfmpeg = FindToolAvailable(root, "ffmpeg");
             var hasFfprobe = FindToolAvailable(root, "ffprobe");
@@ -1158,6 +1195,7 @@ public partial class MainWindow : Window
         var ordered = Subtitles.OrderBy(subtitle => subtitle.StartSeconds)
             .ThenBy(subtitle => subtitle.EndSeconds)
             .ToArray();
+        if (ordered.SequenceEqual(Subtitles)) return;
         for (var targetIndex = 0; targetIndex < ordered.Length; targetIndex++)
         {
             var currentIndex = Subtitles.IndexOf(ordered[targetIndex]);
@@ -1179,7 +1217,7 @@ public partial class MainWindow : Window
 
     private async void ChooseFfmpeg_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = NewExecutableDialog("选择 ffmpeg.exe");
+        var dialog = NewExecutableDialog("选择 ffmpeg.exe", "ffmpeg.exe");
         if (dialog.ShowDialog(this) == true)
         {
             FfmpegPathBox.Text = dialog.FileName;
@@ -1194,7 +1232,7 @@ public partial class MainWindow : Window
 
     private async void ChooseFfprobe_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = NewExecutableDialog("选择 ffprobe.exe");
+        var dialog = NewExecutableDialog("选择 ffprobe.exe", "ffprobe.exe");
         if (dialog.ShowDialog(this) == true)
         {
             FfprobePathBox.Text = dialog.FileName;
@@ -1272,6 +1310,8 @@ public partial class MainWindow : Window
 
     private async Task ExportAsync()
     {
+        if (_activeTranscriptionTask is { IsCompleted: false })
+            await StopTranscriptionAsync();
         if (!TryValidatePlan(out var validationMessage))
         {
             ShowError("剪辑计划需要调整", validationMessage);
@@ -1435,6 +1475,8 @@ public partial class MainWindow : Window
         ];
         foreach (var control in editingControls)
             control.IsEnabled = enabled;
+        _editorEnabled = enabled;
+        UpdateTranscriptionControls();
     }
 
     private async void RefreshJobs_Click(object sender, RoutedEventArgs e) => await RefreshJobsAsync();
@@ -1475,9 +1517,13 @@ public partial class MainWindow : Window
 
     private async void JobsList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        if (JobsList.SelectedItem is not JobItem job) return;
+        if (JobsList.SelectedItem is not JobItem job || _restoringPlan || _isClosing || _closePending) return;
+        _restoringPlan = true;
+        SetExportEditingEnabled(false);
+        ExportButton.IsEnabled = false;
         try
         {
+            await StopTranscriptionAsync();
             SetStatus($"正在恢复 {job.Title}…");
             var result = await RunCliAsync(["load-plan", "--id", job.Id, "--json"], CancellationToken.None);
             using var document = ParseLastJson(result);
@@ -1503,10 +1549,12 @@ public partial class MainWindow : Window
             var changedSource = !string.Equals(_sourcePath, plan.SourcePath, StringComparison.OrdinalIgnoreCase);
             if (changedSource)
             {
-                var imported = await ImportMediaAsync(plan.SourcePath);
+                var imported = await ImportMediaAsync(plan.SourcePath, forRestore: true);
                 if (!imported) return;
             }
+            await StopTranscriptionAsync();
             _jobId = plan.JobId ?? job.Id;
+            ClearTranscript("正在查找此任务的转写证据…");
             var missingAnalysisTrack = plan.AnalysisAudioStreamIndex is { } savedAnalysisIndex
                                        && AudioTracks.Count > 0
                                        && AudioTracks.All(track => track.StreamIndex != savedAnalysisIndex);
@@ -1532,18 +1580,25 @@ public partial class MainWindow : Window
             Keeps.Clear();
             foreach (var segment in plan.Keep.OrderBy(segment => segment.StartSeconds))
                 Keeps.Add(new KeepSegment { Number = Keeps.Count + 1, StartSeconds = segment.StartSeconds, EndSeconds = segment.EndSeconds });
-            Subtitles.Clear();
-            foreach (var subtitle in plan.Subtitles.OrderBy(item => item.StartSeconds).ThenBy(item => item.EndSeconds))
-                Subtitles.Add(new SubtitleDraft { StartSeconds = subtitle.StartSeconds, EndSeconds = subtitle.EndSeconds, Text = subtitle.Text });
+            Subtitles.ReplaceAll(plan.Subtitles.OrderBy(item => item.StartSeconds).ThenBy(item => item.EndSeconds)
+                .Select(item => new SubtitleDraft { StartSeconds = item.StartSeconds, EndSeconds = item.EndSeconds, Text = item.Text }).ToArray());
             if (!string.IsNullOrWhiteSpace(plan.OutputPath)) OutputPathBox.Text = plan.OutputPath;
             RefreshKeepSummary();
             SetStatus(missingAnalysisTrack
                 ? $"已恢复 {job.Title} 的剪辑计划；原分析轨已不存在，已改用 A1"
                 : $"已恢复 {job.Title} 的剪辑计划");
+            await StartTranscriptionAsync(cacheOnly: true);
         }
         catch (Exception ex)
         {
             ShowError("恢复任务失败", ex.Message);
+        }
+        finally
+        {
+            _restoringPlan = false;
+            var enabled = !_isClosing && !_closePending && !_isImporting && _activeExportTask is not { IsCompleted: false };
+            SetExportEditingEnabled(enabled);
+            ExportButton.IsEnabled = enabled;
         }
     }
 
@@ -1622,17 +1677,18 @@ public partial class MainWindow : Window
         PreviewTimeText.Text = $"{FormatClock(current)} / {FormatClock(_durationSeconds)}";
     }
 
-    private async Task<bool> SaveDraftQuietlyAsync()
+    private async Task<bool> SaveDraftQuietlyAsync(CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(_sourcePath) || _durationSeconds <= 0 || _isClosing) return true;
-        await _draftSaveLock.WaitAsync();
+        await _draftSaveLock.WaitAsync(cancellationToken);
         try
         {
             if (_isClosing) return true;
             CommitGridEdits();
             SortSubtitles();
             var planPath = await WritePlanFileAsync(OutputPathBox.Text, Path.ChangeExtension(OutputPathBox.Text, ".srt"));
-            var result = await RunCliAsync(WithToolPaths(["save-plan", "--plan", planPath, "--json"]), CancellationToken.None);
+            cancellationToken.ThrowIfCancellationRequested();
+            var result = await RunCliAsync(WithToolPaths(["save-plan", "--plan", planPath, "--json"]), cancellationToken);
             using var document = ParseLastJson(result);
             if (result.ExitCode == 0 && document is not null && ReadOk(document.RootElement))
             {
@@ -1643,6 +1699,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!_isClosing)
                 SetStatus($"计划暂未保存到任务库：{ex.Message}");
             return false;
@@ -2138,13 +2195,13 @@ public partial class MainWindow : Window
         return tracks;
     }
 
-    private static OpenFileDialog NewExecutableDialog(string title) => new()
+    private static OpenFileDialog NewExecutableDialog(string title, string fileName) => new()
     {
         Title = title,
         Filter = "Windows 可执行文件|*.exe|所有文件|*.*",
         CheckFileExists = true,
         Multiselect = false,
-        FileName = title.Contains("ffprobe", StringComparison.OrdinalIgnoreCase) ? "ffprobe.exe" : "ffmpeg.exe",
+        FileName = fileName,
     };
 
     private async Task PersistToolSettingsAsync()
