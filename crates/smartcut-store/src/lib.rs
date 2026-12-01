@@ -142,9 +142,27 @@ impl Store {
         let connection = Connection::open(path)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        if path != Path::new(":memory:") {
-            connection.pragma_update(None, "journal_mode", "WAL")?;
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version == SCHEMA_VERSION {
+            return Ok(Self { connection });
         }
+        // A new desktop session may start several CLI processes concurrently.
+        // Serialize the upgrade and its backup across those processes.
+        let _migration_guard = if path != Path::new(":memory:") {
+            let mut lock_path = path.as_os_str().to_owned();
+            lock_path.push(".migration.lock");
+            let guard = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)?;
+            guard.lock()?;
+            connection.pragma_update(None, "journal_mode", "WAL")?;
+            Some(guard)
+        } else {
+            None
+        };
         let mut store = Self { connection };
         if path != Path::new(":memory:") {
             store.backup_before_upgrade(path)?;

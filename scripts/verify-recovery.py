@@ -23,6 +23,11 @@ def main():
             assert (result.returncode == 0) == success and payload["ok"] == success, payload
             return payload
 
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda _: call("list-jobs"), range(6)))
+            assert all(result["jobs"] == [] for result in results)
+
         for case, existing in [("before",0), ("between",1), ("after",2), ("collision",0), ("same",0)]:
             directory = root / case
             directory.mkdir()
