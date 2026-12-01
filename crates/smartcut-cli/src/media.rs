@@ -4,7 +4,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use smartcut_core::EditPlan;
 use smartcut_store::ArtifactMetadata;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
@@ -150,7 +150,12 @@ pub(crate) fn probe_file(path: &Path, ffprobe: &Path) -> Result<(serde_json::Val
         .context("素材缺少有效时长")?;
     let mut video = Vec::new();
     let mut audio = Vec::new();
+    let mut streams = Vec::new();
     for stream in parsed.streams {
+        streams.push(serde_json::json!({
+            "index": stream.index,
+            "codecType": stream.codec_type
+        }));
         match stream.codec_type.as_deref() {
             Some("video") => video.push(serde_json::json!({
                 "index": stream.index, "codec": stream.codec_name, "width": stream.width,
@@ -175,6 +180,7 @@ pub(crate) fn probe_file(path: &Path, ffprobe: &Path) -> Result<(serde_json::Val
             "path": path,
             "durationSeconds": duration,
             "format": parsed.format.format_name,
+            "streams": streams,
             "video": video,
             "audio": audio
         }),
@@ -269,7 +275,9 @@ fn export_inner(
             bail!("保留区间结束位置 {kept_end:.3} 秒超出素材时长 {source_duration:.3} 秒");
         }
     }
-    let audio_count = source_media["audio"].as_array().map_or(0, Vec::len);
+    let audio_ordinals =
+        resolve_audio_ordinals(&source_media, plan.output_audio_stream_indices.as_deref())?;
+    let audio_count = audio_ordinals.len();
     let requested_duration = plan.time_base.ticks_to_seconds(plan.total_output_ticks());
     let temp_video = temp_path(&output_path)?;
     let temp_srt = temp_path(&srt_path)?;
@@ -287,7 +295,7 @@ fn export_inner(
         "{}",
         serde_json::json!({"event":"progress","stage":"prepare","percent":0,"message":"正在准备导出"})
     );
-    let filter = build_filter(&plan, audio_count)?;
+    let filter = build_filter(&plan, &audio_ordinals)?;
     let mut command = Command::new(&ffmpeg);
     command
         .args(["-hide_banner", "-nostdin", "-i"])
@@ -295,8 +303,8 @@ fn export_inner(
         .args(["-filter_complex_threads", "1", "-filter_complex"])
         .arg(filter)
         .args(["-map", "[vout]"]);
-    for index in 0..audio_count {
-        command.args(["-map", &format!("[aout{index}]")]);
+    for output_index in 0..audio_count {
+        command.args(["-map", &format!("[aout{output_index}]")]);
     }
     command
         .args([
@@ -358,9 +366,9 @@ fn export_inner(
         probe_file(&temp_video, &ffprobe).context("导出视频复核失败")?;
     let output_audio = output_media["audio"].as_array().map_or(0, Vec::len);
     if output_audio != audio_count {
-        bail!("导出音轨复核失败：输入 {audio_count} 条，输出 {output_audio} 条");
+        bail!("导出音轨复核失败：选中 {audio_count} 条，输出 {output_audio} 条");
     }
-    validate_audio_layout(&source_media, &output_media)?;
+    validate_audio_layout(&source_media, &output_media, &audio_ordinals)?;
     let cfr_expectation = expected_cfr_frames(&plan, &source_media);
     let expected_duration = cfr_expectation
         .map(|(_, duration)| duration)
@@ -468,11 +476,65 @@ fn export_inner(
     Ok(())
 }
 
-fn validate_audio_layout(source: &serde_json::Value, output: &serde_json::Value) -> Result<()> {
+fn resolve_audio_ordinals(
+    source_media: &serde_json::Value,
+    requested_indices: Option<&[u32]>,
+) -> Result<Vec<usize>> {
+    let audio_tracks = source_media["audio"]
+        .as_array()
+        .context("无法读取源音轨清单")?;
+    let Some(requested_indices) = requested_indices else {
+        return Ok((0..audio_tracks.len()).collect());
+    };
+
+    let mut seen = BTreeSet::new();
+    let mut ordinals = Vec::with_capacity(requested_indices.len());
+    for stream_index in requested_indices {
+        if !seen.insert(*stream_index) {
+            bail!("剪辑计划重复选择音频流索引 {stream_index}");
+        }
+        if let Some(ordinal) = audio_tracks
+            .iter()
+            .position(|track| track["index"].as_u64() == Some(u64::from(*stream_index)))
+        {
+            ordinals.push(ordinal);
+            continue;
+        }
+        if let Some(stream) = source_media["streams"].as_array().and_then(|streams| {
+            streams
+                .iter()
+                .find(|stream| stream["index"].as_u64() == Some(u64::from(*stream_index)))
+        }) {
+            let codec_type = stream["codecType"].as_str().unwrap_or("unknown");
+            bail!("剪辑计划选择的流索引 {stream_index} 是 {codec_type} 流，不是音频流");
+        }
+        bail!("剪辑计划选择的音频流索引 {stream_index} 在素材中不存在");
+    }
+    Ok(ordinals)
+}
+
+fn validate_audio_layout(
+    source: &serde_json::Value,
+    output: &serde_json::Value,
+    selected_audio_ordinals: &[usize],
+) -> Result<()> {
     let source_tracks = source["audio"].as_array().context("无法读取源音轨清单")?;
     let output_tracks = output["audio"].as_array().context("无法读取输出音轨清单")?;
-    for (index, (source_track, output_track)) in source_tracks.iter().zip(output_tracks).enumerate()
+    if output_tracks.len() != selected_audio_ordinals.len() {
+        bail!(
+            "导出音轨复核失败：选中 {} 条，输出 {} 条",
+            selected_audio_ordinals.len(),
+            output_tracks.len()
+        );
+    }
+    for (index, (source_ordinal, output_track)) in selected_audio_ordinals
+        .iter()
+        .zip(output_tracks)
+        .enumerate()
     {
+        let source_track = source_tracks
+            .get(*source_ordinal)
+            .context("剪辑计划引用了不存在的源音轨")?;
         for property in ["channels", "sampleRate"] {
             if let (Some(expected), Some(actual)) =
                 (source_track.get(property), output_track.get(property))
@@ -641,7 +703,7 @@ fn temp_path(destination: &Path) -> Result<PathBuf> {
     )))
 }
 
-fn build_filter(plan: &EditPlan, audio_count: usize) -> Result<String> {
+fn build_filter(plan: &EditPlan, audio_ordinals: &[usize]) -> Result<String> {
     let count = plan.keep.len();
     if count == 0 {
         bail!("剪辑计划至少需要一个保留区间");
@@ -655,9 +717,9 @@ fn build_filter(plan: &EditPlan, audio_count: usize) -> Result<String> {
             seconds(range.start),
             seconds(range.end)
         ));
-        for track in 0..audio_count {
+        for (track, source_ordinal) in audio_ordinals.iter().enumerate() {
             graph.push(format!(
-                "[0:a:{track}]atrim=start={}:end={},asetpts=PTS-STARTPTS[aout{track}]",
+                "[0:a:{source_ordinal}]atrim=start={}:end={},asetpts=PTS-STARTPTS[aout{track}]",
                 seconds(range.start),
                 seconds(range.end)
             ));
@@ -668,9 +730,9 @@ fn build_filter(plan: &EditPlan, audio_count: usize) -> Result<String> {
         "[0:v:0]split={count}{}",
         (0..count).map(|i| format!("[vsrc{i}]")).collect::<String>()
     ));
-    for track in 0..audio_count {
+    for (track, source_ordinal) in audio_ordinals.iter().enumerate() {
         graph.push(format!(
-            "[0:a:{track}]asplit={count}{}",
+            "[0:a:{source_ordinal}]asplit={count}{}",
             (0..count)
                 .map(|i| format!("[asrc{track}_{i}]"))
                 .collect::<String>()
@@ -683,14 +745,15 @@ fn build_filter(plan: &EditPlan, audio_count: usize) -> Result<String> {
             "[vsrc{index}]trim=start={start}:end={end},setpts=PTS-STARTPTS[v{index}]"
         ));
         concat_inputs.push_str(&format!("[v{index}]"));
-        for track in 0..audio_count {
+        for track in 0..audio_ordinals.len() {
             graph.push(format!("[asrc{track}_{index}]atrim=start={start}:end={end},asetpts=PTS-STARTPTS[a{track}_{index}]"));
             concat_inputs.push_str(&format!("[a{track}_{index}]"));
         }
     }
     graph.push(format!(
-        "{concat_inputs}concat=n={count}:v=1:a={audio_count}[vout]{}",
-        (0..audio_count)
+        "{concat_inputs}concat=n={count}:v=1:a={}[vout]{}",
+        audio_ordinals.len(),
+        (0..audio_ordinals.len())
             .map(|i| format!("[aout{i}]"))
             .collect::<String>()
     ));
@@ -794,4 +857,107 @@ fn sha256_file(path: &Path, cancel: &Receiver<()>, start: u8, end: u8) -> Result
         }
     }
     Ok(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smartcut_core::{TimeBase, TimeRange};
+
+    fn source_media() -> serde_json::Value {
+        serde_json::json!({
+            "streams": [
+                {"index": 0, "codecType": "video"},
+                {"index": 1, "codecType": "audio"},
+                {"index": 2, "codecType": "subtitle"},
+                {"index": 3, "codecType": "audio"}
+            ],
+            "audio": [
+                {"index": 1, "channels": 2, "sampleRate": 48000},
+                {"index": 3, "channels": 1, "sampleRate": 44100}
+            ]
+        })
+    }
+
+    fn plan() -> EditPlan {
+        EditPlan {
+            schema_version: 2,
+            job_id: "job-test".into(),
+            source_path: "clip.mp4".into(),
+            time_base: TimeBase::MILLISECONDS,
+            source_duration_ticks: 10_000,
+            revision: 1,
+            keep: vec![TimeRange::new(0, 2_000), TimeRange::new(5_000, 7_000)],
+            output_audio_stream_indices: Some(vec![]),
+            subtitles: Vec::new(),
+            output_path: None,
+            srt_path: None,
+        }
+    }
+
+    #[test]
+    fn resolves_legacy_all_explicit_order_and_empty_audio_selection() {
+        let media = source_media();
+        assert_eq!(resolve_audio_ordinals(&media, None).unwrap(), vec![0, 1]);
+        assert_eq!(
+            resolve_audio_ordinals(&media, Some(&[3, 1])).unwrap(),
+            vec![1, 0]
+        );
+        assert_eq!(
+            resolve_audio_ordinals(&media, Some(&[])).unwrap(),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_missing_and_non_audio_stream_indices() {
+        let media = source_media();
+        let duplicate = resolve_audio_ordinals(&media, Some(&[1, 1])).unwrap_err();
+        assert!(duplicate.to_string().contains("重复选择"));
+
+        let non_audio = resolve_audio_ordinals(&media, Some(&[2])).unwrap_err();
+        assert!(non_audio.to_string().contains("subtitle 流，不是音频流"));
+
+        let missing = resolve_audio_ordinals(&media, Some(&[99])).unwrap_err();
+        assert!(missing.to_string().contains("索引 99"));
+        assert!(missing.to_string().contains("不存在"));
+    }
+
+    #[test]
+    fn builds_video_only_filter_when_selection_is_empty() {
+        let filter = build_filter(&plan(), &[]).unwrap();
+        assert!(filter.contains("concat=n=2:v=1:a=0[vout]"));
+        assert!(!filter.contains("[0:a:"));
+        assert!(!filter.contains("[aout"));
+    }
+
+    #[test]
+    fn builds_audio_filters_and_concat_outputs_in_selected_order() {
+        let filter = build_filter(&plan(), &[1, 0]).unwrap();
+        assert!(filter.contains("[0:a:1]asplit=2[asrc0_0][asrc0_1]"));
+        assert!(filter.contains("[0:a:0]asplit=2[asrc1_0][asrc1_1]"));
+        assert!(
+            filter
+                .contains("[v0][a0_0][a1_0][v1][a0_1][a1_1]concat=n=2:v=1:a=2[vout][aout0][aout1]")
+        );
+    }
+
+    #[test]
+    fn validates_selected_audio_layout_in_selection_order() {
+        let source = source_media();
+        let output = serde_json::json!({
+            "audio": [
+                {"channels": 1, "sampleRate": 44100},
+                {"channels": 2, "sampleRate": 48000}
+            ]
+        });
+        validate_audio_layout(&source, &output, &[1, 0]).unwrap();
+        let wrong_layout = serde_json::json!({
+            "audio": [
+                {"channels": 2, "sampleRate": 44100},
+                {"channels": 2, "sampleRate": 48000}
+            ]
+        });
+        assert!(validate_audio_layout(&source, &wrong_layout, &[1, 0]).is_err());
+    }
 }

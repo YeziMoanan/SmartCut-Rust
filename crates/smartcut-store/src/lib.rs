@@ -461,6 +461,7 @@ mod tests {
             source_duration_ticks: 5_000,
             revision: 2,
             keep: vec![TimeRange::new(0, 5_000)],
+            output_audio_stream_indices: None,
             subtitles: vec![SubtitleCue::new(100, 900, "测试")],
             output_path: Some("output.mp4".into()),
             srt_path: Some("output.srt".into()),

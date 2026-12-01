@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
@@ -24,6 +25,7 @@ public partial class MainWindow : Window
 
     public ObservableCollection<KeepSegment> Keeps { get; } = [];
     public ObservableCollection<SubtitleDraft> Subtitles { get; } = [];
+    public ObservableCollection<AudioTrackDraft> AudioTracks { get; } = [];
 
     private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private readonly SemaphoreSlim _draftSaveLock = new(1, 1);
@@ -36,6 +38,7 @@ public partial class MainWindow : Window
     private bool _isClosing;
     private bool _closePending;
     private bool _allowClose;
+    private bool _suppressAudioSelectionEvents;
 
     public MainWindow()
     {
@@ -175,7 +178,7 @@ public partial class MainWindow : Window
             }
             var previewUri = new Uri(sourcePath, UriKind.Absolute);
             var mediaInfo = BuildMediaInfo(media, durationSeconds);
-            var audioTracks = ReadTrackLabels(media, audio: true);
+            var audioTracks = ReadAudioTracks(media);
             var outputDirectory = Path.GetDirectoryName(sourcePath) ?? Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
             var outputStem = Path.GetFileNameWithoutExtension(sourcePath) + "_剪辑";
 
@@ -187,7 +190,7 @@ public partial class MainWindow : Window
             SidebarMediaMeta.Text = FormatDuration(_durationSeconds);
             MediaNameText.Text = Path.GetFileName(path);
             MediaInfoText.Text = mediaInfo;
-            AudioTracksList.ItemsSource = audioTracks;
+            ReplaceAudioTracks(audioTracks);
 
             Keeps.Clear();
             if (_durationSeconds > 0)
@@ -213,6 +216,67 @@ public partial class MainWindow : Window
             ShowError("导入失败", ex.Message);
             return false;
         }
+    }
+
+    private void ReplaceAudioTracks(IEnumerable<AudioTrackDraft> tracks)
+    {
+        foreach (var track in AudioTracks)
+            track.PropertyChanged -= AudioTrack_PropertyChanged;
+
+        _suppressAudioSelectionEvents = true;
+        try
+        {
+            AudioTracks.Clear();
+            foreach (var track in tracks)
+            {
+                track.PropertyChanged += AudioTrack_PropertyChanged;
+                AudioTracks.Add(track);
+            }
+        }
+        finally
+        {
+            _suppressAudioSelectionEvents = false;
+        }
+
+        AudioTracksEmptyText.Visibility = AudioTracks.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        UpdateAudioTrackSelectionSummary();
+    }
+
+    private async void AudioTrack_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(AudioTrackDraft.IsSelected)) return;
+        UpdateAudioTrackSelectionSummary();
+        if (_suppressAudioSelectionEvents || string.IsNullOrWhiteSpace(_sourcePath)) return;
+        await SaveDraftQuietlyAsync();
+    }
+
+    private async void SelectAllAudioTracks_Click(object sender, RoutedEventArgs e) => await SetAudioTrackSelectionAsync(selected: true);
+
+    private async void ClearAudioTracks_Click(object sender, RoutedEventArgs e) => await SetAudioTrackSelectionAsync(selected: false);
+
+    private async Task SetAudioTrackSelectionAsync(bool selected)
+    {
+        if (AudioTracks.Count == 0) return;
+        _suppressAudioSelectionEvents = true;
+        try
+        {
+            foreach (var track in AudioTracks)
+                track.IsSelected = selected;
+        }
+        finally
+        {
+            _suppressAudioSelectionEvents = false;
+        }
+
+        UpdateAudioTrackSelectionSummary();
+        await SaveDraftQuietlyAsync();
+    }
+
+    private void UpdateAudioTrackSelectionSummary()
+    {
+        if (AudioTrackSelectionSummary is null) return;
+        var selectedCount = AudioTracks.Count(track => track.IsSelected);
+        AudioTrackSelectionSummary.Text = $"{selectedCount} / {AudioTracks.Count} 已选择";
     }
 
     private async void RefreshDiagnostics_Click(object sender, RoutedEventArgs e) => await RefreshDiagnosticsAsync(restoreConfiguredPaths: true);
@@ -633,6 +697,9 @@ public partial class MainWindow : Window
             ChooseOutputButton,
             RefreshJobsButton,
             JobsList,
+            AudioTracksList,
+            SelectAllAudioTracksButton,
+            ClearAudioTracksButton,
         ];
         foreach (var control in editingControls)
             control.IsEnabled = enabled;
@@ -708,6 +775,18 @@ public partial class MainWindow : Window
                 if (!imported) return;
             }
             _jobId = plan.JobId ?? job.Id;
+            _suppressAudioSelectionEvents = true;
+            try
+            {
+                var selectedAudioStreams = plan.OutputAudioStreamIndices;
+                foreach (var track in AudioTracks)
+                    track.IsSelected = selectedAudioStreams is null || selectedAudioStreams.Contains(track.StreamIndex);
+            }
+            finally
+            {
+                _suppressAudioSelectionEvents = false;
+            }
+            UpdateAudioTrackSelectionSummary();
             Keeps.Clear();
             foreach (var segment in plan.Keep.OrderBy(segment => segment.StartSeconds))
                 Keeps.Add(new KeepSegment { Number = Keeps.Count + 1, StartSeconds = segment.StartSeconds, EndSeconds = segment.EndSeconds });
@@ -833,7 +912,7 @@ public partial class MainWindow : Window
         _jobId = id;
         var path = Path.Combine(directory, $"plan-{id}.json");
         var plan = new PlanDto(
-            SchemaVersion: 1,
+            SchemaVersion: 2,
             JobId: id,
             SourcePath: _sourcePath,
             DurationSeconds: _durationSeconds,
@@ -845,7 +924,9 @@ public partial class MainWindow : Window
                 .Where(subtitle => !string.IsNullOrWhiteSpace(subtitle.Text))
                 .OrderBy(subtitle => subtitle.StartSeconds)
                 .ThenBy(subtitle => subtitle.EndSeconds)
-                .Select(subtitle => new SubtitleDto(subtitle.StartSeconds, subtitle.EndSeconds, subtitle.Text)).ToArray());
+                .Select(subtitle => new SubtitleDto(subtitle.StartSeconds, subtitle.EndSeconds, subtitle.Text)).ToArray(),
+            OutputAudioStreamIndices: AudioTracks.Where(track => track.IsSelected)
+                .Select(track => track.StreamIndex).ToArray());
 
         var tempPath = path + ".tmp";
         await File.WriteAllTextAsync(tempPath, JsonSerializer.Serialize(plan, JsonOptions));
@@ -1263,6 +1344,42 @@ public partial class MainWindow : Window
         return labels;
     }
 
+    private static List<AudioTrackDraft> ReadAudioTracks(JsonElement media)
+    {
+        var array = FindArray(media, "audio", "audioStreams", "audio_streams", "audios");
+        if (array is null && TryGetProperty(media, "streams", out var streams) && streams.ValueKind == JsonValueKind.Array)
+            array = streams;
+
+        var tracks = new List<AudioTrackDraft>();
+        if (array is null) return tracks;
+
+        foreach (var item in array.Value.EnumerateArray())
+        {
+            var type = FindString(item, "codec_type", "type");
+            if (type is not null && !type.Equals("audio", StringComparison.OrdinalIgnoreCase)) continue;
+
+            var indexText = FindString(item, "index", "streamIndex", "trackIndex");
+            if (!uint.TryParse(indexText, System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out var streamIndex))
+                continue;
+
+            var channels = FindString(item, "channels", "channelCount");
+            var channelDescription = channels switch
+            {
+                "1" => "单声道",
+                "2" => "立体声",
+                null => "声道未知",
+                _ => $"{channels} 声道",
+            };
+            var codec = FindString(item, "codecName", "codec_name", "codec") ?? "编码未知";
+            var sampleRate = FindString(item, "sampleRate", "sample_rate");
+            var title = FindString(item, "title");
+            tracks.Add(new AudioTrackDraft(streamIndex, tracks.Count + 1, codec, channelDescription, sampleRate, title));
+        }
+
+        return tracks;
+    }
+
     private static OpenFileDialog NewExecutableDialog(string title) => new()
     {
         Title = title,
@@ -1374,7 +1491,8 @@ public partial class MainWindow : Window
         string OutputPath,
         string SrtPath,
         IReadOnlyList<KeepDto> Keep,
-        IReadOnlyList<SubtitleDto> Subtitles);
+        IReadOnlyList<SubtitleDto> Subtitles,
+        IReadOnlyList<uint>? OutputAudioStreamIndices);
     private sealed record KeepDto(double StartSeconds, double EndSeconds);
     private sealed record SubtitleDto(double StartSeconds, double EndSeconds, string Text);
     private sealed record ExportWarning(

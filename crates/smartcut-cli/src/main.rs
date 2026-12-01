@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(crate) const SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +22,8 @@ pub(crate) struct PlanFile {
     pub(crate) output_path: Option<PathBuf>,
     pub(crate) srt_path: Option<PathBuf>,
     pub(crate) keep: Vec<SecondsRange>,
+    #[serde(default)]
+    pub(crate) output_audio_stream_indices: Option<Vec<u32>>,
     pub(crate) subtitles: Vec<SecondsCue>,
 }
 
@@ -50,6 +52,7 @@ struct CliPlan {
     output_path: Option<String>,
     srt_path: Option<String>,
     keep: Vec<SecondsRangeOut>,
+    output_audio_stream_indices: Option<Vec<u32>>,
     subtitles: Vec<SecondsCueOut>,
 }
 
@@ -184,9 +187,7 @@ pub(crate) fn store() -> Result<Store> {
 pub(crate) fn parse_plan_file(path: &Path) -> Result<(PlanFile, EditPlan)> {
     let data = fs::read(path).with_context(|| format!("无法读取剪辑计划 {}", path.display()))?;
     let mut request: PlanFile = serde_json::from_slice(&data).context("剪辑计划 JSON 格式错误")?;
-    if request.schema_version != SCHEMA_VERSION {
-        bail!("不支持剪辑计划版本 {}", request.schema_version);
-    }
+    ensure_supported_schema(request.schema_version)?;
     if request
         .job_id
         .as_deref()
@@ -200,6 +201,13 @@ pub(crate) fn parse_plan_file(path: &Path) -> Result<(PlanFile, EditPlan)> {
     plan.validate()
         .map_err(|error| anyhow!("剪辑计划校验失败: {error}"))?;
     Ok((request, plan))
+}
+
+fn ensure_supported_schema(schema_version: u32) -> Result<()> {
+    if !matches!(schema_version, 1 | SCHEMA_VERSION) {
+        bail!("不支持剪辑计划版本 {schema_version}");
+    }
+    Ok(())
 }
 
 fn to_core_plan(request: &PlanFile) -> Result<EditPlan> {
@@ -225,7 +233,7 @@ fn to_core_plan(request: &PlanFile) -> Result<EditPlan> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(EditPlan {
-        schema_version: SCHEMA_VERSION,
+        schema_version: request.schema_version,
         job_id: request.job_id.clone().unwrap_or_default(),
         source_path: request.source_path.to_string_lossy().into_owned(),
         time_base: TimeBase {
@@ -235,6 +243,7 @@ fn to_core_plan(request: &PlanFile) -> Result<EditPlan> {
         source_duration_ticks: seconds_to_ticks(request.duration_seconds)?,
         revision: 1,
         keep,
+        output_audio_stream_indices: request.output_audio_stream_indices.clone(),
         subtitles,
         output_path: request
             .output_path
@@ -278,6 +287,7 @@ fn from_core_plan(plan: &EditPlan, output: Option<PathBuf>, srt: Option<PathBuf>
                 end_seconds: plan.time_base.ticks_to_seconds(r.end),
             })
             .collect(),
+        output_audio_stream_indices: plan.output_audio_stream_indices.clone(),
         subtitles: plan
             .subtitles
             .iter()
@@ -340,4 +350,57 @@ fn set_tools(options: &BTreeMap<String, String>) -> Result<()> {
     }
     println!("{}", serde_json::json!({ "ok": true }));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan_request(schema_version: u32, audio_indices: Option<serde_json::Value>) -> PlanFile {
+        let mut value = serde_json::json!({
+            "schemaVersion": schema_version,
+            "jobId": "job-test",
+            "sourcePath": "clip.mp4",
+            "durationSeconds": 10.0,
+            "outputPath": "output.mp4",
+            "srtPath": "output.srt",
+            "keep": [{"startSeconds": 0.0, "endSeconds": 5.0}],
+            "subtitles": []
+        });
+        if let Some(audio_indices) = audio_indices {
+            value["outputAudioStreamIndices"] = audio_indices;
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn reads_legacy_and_current_plan_schemas() {
+        ensure_supported_schema(1).unwrap();
+        ensure_supported_schema(SCHEMA_VERSION).unwrap();
+        assert!(ensure_supported_schema(3).is_err());
+        assert_eq!(SCHEMA_VERSION, 2);
+    }
+
+    #[test]
+    fn plan_audio_selection_preserves_legacy_null_and_empty_semantics() {
+        for request in [
+            plan_request(1, None),
+            plan_request(2, Some(serde_json::Value::Null)),
+        ] {
+            let plan = to_core_plan(&request).unwrap();
+            assert_eq!(plan.schema_version, request.schema_version);
+            assert_eq!(plan.output_audio_stream_indices, None);
+        }
+
+        let request = plan_request(2, Some(serde_json::json!([4, 1])));
+        assert_eq!(
+            to_core_plan(&request).unwrap().output_audio_stream_indices,
+            Some(vec![4, 1])
+        );
+        let request = plan_request(2, Some(serde_json::json!([])));
+        assert_eq!(
+            to_core_plan(&request).unwrap().output_audio_stream_indices,
+            Some(vec![])
+        );
+    }
 }

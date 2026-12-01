@@ -1,6 +1,7 @@
 //! Shared, deterministic edit-plan and timeline types.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +99,11 @@ pub struct EditPlan {
     pub source_duration_ticks: i64,
     pub revision: u64,
     pub keep: Vec<TimeRange>,
+    /// Global ffprobe stream indices to include in the rendered output.
+    /// `None` preserves legacy behavior and includes every audio stream;
+    /// `Some([])` intentionally exports no audio.
+    #[serde(default)]
+    pub output_audio_stream_indices: Option<Vec<u32>>,
     #[serde(default)]
     pub subtitles: Vec<SubtitleCue>,
     #[serde(default)]
@@ -109,7 +115,7 @@ pub struct EditPlan {
 impl EditPlan {
     /// Validate the source bounds and ordered, non-overlapping keep ranges.
     pub fn validate(&self) -> Result<(), PlanError> {
-        if self.schema_version != 1 {
+        if !matches!(self.schema_version, 1 | 2) {
             return Err(PlanError::UnsupportedSchema(self.schema_version));
         }
         if self.job_id.trim().is_empty() {
@@ -137,6 +143,15 @@ impl EditPlan {
                 return Err(PlanError::UnorderedOrOverlappingRanges(index));
             }
             previous_end = range.end;
+        }
+
+        let mut selected_audio = BTreeSet::new();
+        if let Some(indices) = &self.output_audio_stream_indices {
+            for stream_index in indices {
+                if !selected_audio.insert(stream_index) {
+                    return Err(PlanError::DuplicateAudioStreamIndex(*stream_index));
+                }
+            }
         }
 
         let mut previous_start = -1;
@@ -259,6 +274,8 @@ pub enum PlanError {
     RangeBeyondSource(usize),
     #[error("keep range {0} is out of order or overlaps the preceding range")]
     UnorderedOrOverlappingRanges(usize),
+    #[error("audio stream index {0} is selected more than once")]
+    DuplicateAudioStreamIndex(u32),
     #[error("subtitle cue {0} has invalid bounds")]
     InvalidSubtitle(usize),
     #[error("subtitle cue {0} has empty text")]
@@ -280,6 +297,7 @@ mod tests {
             source_duration_ticks: 12_000,
             revision: 0,
             keep: vec![TimeRange::new(1_000, 3_000), TimeRange::new(8_000, 10_000)],
+            output_audio_stream_indices: None,
             subtitles: vec![SubtitleCue::new(8_500, 9_500, "你好")],
             output_path: None,
             srt_path: None,
@@ -305,6 +323,40 @@ mod tests {
         assert_eq!(value["schemaVersion"], 1);
         assert_eq!(value["timeBase"]["numerator"], 1);
         assert_eq!(value["sourceDurationTicks"], 12_000);
+    }
+
+    #[test]
+    fn accepts_current_schema_and_rejects_unknown_schema() {
+        let mut plan = sample_plan();
+        plan.schema_version = 2;
+        plan.validate().unwrap();
+        plan.schema_version = 3;
+        assert_eq!(plan.validate(), Err(PlanError::UnsupportedSchema(3)));
+    }
+
+    #[test]
+    fn audio_selection_keeps_missing_and_empty_distinct() {
+        let mut legacy_value = serde_json::to_value(sample_plan()).unwrap();
+        legacy_value
+            .as_object_mut()
+            .unwrap()
+            .remove("outputAudioStreamIndices");
+        let legacy: EditPlan = serde_json::from_value(legacy_value).unwrap();
+        assert_eq!(legacy.output_audio_stream_indices, None);
+        let mut explicit_none = sample_plan();
+        explicit_none.output_audio_stream_indices = Some(vec![]);
+        let value = serde_json::to_value(explicit_none).unwrap();
+        assert_eq!(value["outputAudioStreamIndices"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn rejects_duplicate_audio_stream_indices() {
+        let mut plan = sample_plan();
+        plan.output_audio_stream_indices = Some(vec![4, 4]);
+        assert_eq!(
+            plan.validate(),
+            Err(PlanError::DuplicateAudioStreamIndex(4))
+        );
     }
 
     #[test]
