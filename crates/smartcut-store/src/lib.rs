@@ -1,0 +1,588 @@
+//! SQLite persistence for plans, job summaries, artifacts, and local settings.
+
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use smartcut_core::EditPlan;
+use thiserror::Error;
+
+const SCHEMA_VERSION: i64 = 1;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("plan serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid plan: {0}")]
+    InvalidPlan(#[from] smartcut_core::PlanError),
+    #[error("unsupported database schema version {0}")]
+    UnsupportedSchema(i64),
+    #[error("job ID {0} does not exist")]
+    UnknownJob(String),
+    #[error("invalid job status {0}")]
+    InvalidStatus(String),
+    #[error("invalid artifact metadata: {0}")]
+    InvalidArtifact(String),
+    #[error("failed to create database directory: {0}")]
+    CreateDirectory(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobSummary {
+    pub job_id: String,
+    pub source_path: String,
+    pub status: String,
+    pub revision: u64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactRecord {
+    pub id: i64,
+    pub job_id: String,
+    pub kind: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    pub verified: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactMetadata {
+    pub kind: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    pub verified: bool,
+}
+
+pub struct Store {
+    connection: Connection,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if path != Path::new(":memory:") {
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let connection = Connection::open(path)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        if path != Path::new(":memory:") {
+            connection.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        let mut store = Self { connection };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// Save a draft and its current plan payload in one SQLite transaction.
+    pub fn save_draft(&mut self, plan: &EditPlan) -> Result<(), StoreError> {
+        plan.validate()?;
+        let payload = serde_json::to_string(plan)?;
+        let now = unix_time_seconds();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO jobs (job_id, source_path, status, revision, created_at, updated_at)
+             VALUES (?1, ?2, 'draft', ?3, ?4, ?4)
+             ON CONFLICT(job_id) DO UPDATE SET
+               source_path = excluded.source_path,
+               status = 'draft',
+               revision = excluded.revision,
+               updated_at = excluded.updated_at",
+            params![plan.job_id, plan.source_path, plan.revision, now],
+        )?;
+        transaction.execute(
+            "INSERT INTO plans (job_id, schema_version, revision, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(job_id) DO UPDATE SET
+               schema_version = excluded.schema_version,
+               revision = excluded.revision,
+               payload_json = excluded.payload_json,
+               updated_at = excluded.updated_at",
+            params![
+                plan.job_id,
+                plan.schema_version,
+                plan.revision,
+                payload,
+                now
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn list_jobs(&self) -> Result<Vec<JobSummary>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT job_id, source_path, status, revision, updated_at
+             FROM jobs ORDER BY updated_at DESC, job_id ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(JobSummary {
+                job_id: row.get(0)?,
+                source_path: row.get(1)?,
+                status: row.get(2)?,
+                revision: row.get::<_, i64>(3)?.max(0) as u64,
+                updated_at: row.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn load_plan(&self, job_id: &str) -> Result<Option<EditPlan>, StoreError> {
+        let payload: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT payload_json FROM plans WHERE job_id = ?1",
+                [job_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        payload
+            .map(|payload| serde_json::from_str(&payload).map_err(StoreError::from))
+            .transpose()
+    }
+
+    /// Record an output after the caller has independently verified it.
+    pub fn record_artifact(
+        &mut self,
+        job_id: &str,
+        kind: &str,
+        path: &str,
+        size_bytes: u64,
+        sha256: Option<&str>,
+        verified: bool,
+    ) -> Result<ArtifactRecord, StoreError> {
+        let now = unix_time_seconds();
+        let transaction = self.connection.transaction()?;
+        let exists = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1)",
+            [job_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !exists {
+            return Err(StoreError::UnknownJob(job_id.to_owned()));
+        }
+        transaction.execute(
+            "INSERT INTO artifacts (job_id, kind, path, size_bytes, sha256, verified, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![job_id, kind, path, size_bytes, sha256, verified, now],
+        )?;
+        let id = transaction.last_insert_rowid();
+        transaction.commit()?;
+        Ok(ArtifactRecord {
+            id,
+            job_id: job_id.to_owned(),
+            kind: kind.to_owned(),
+            path: path.to_owned(),
+            size_bytes,
+            sha256: sha256.map(str::to_owned),
+            verified,
+            created_at: now,
+        })
+    }
+
+    /// Atomically save the final plan, register its video and subtitle files,
+    /// and set the job's delivered status. The job is created if it does not
+    /// exist yet. Artifact kinds must be exactly `video` and `subtitle`.
+    pub fn complete_export(
+        &mut self,
+        plan: &EditPlan,
+        artifacts: [ArtifactMetadata; 2],
+        status: &str,
+    ) -> Result<Vec<ArtifactRecord>, StoreError> {
+        plan.validate()?;
+        if !matches!(status, "completed" | "completed_with_warnings") {
+            return Err(StoreError::InvalidStatus(status.to_owned()));
+        }
+        validate_export_artifacts(&artifacts, status)?;
+
+        let payload = serde_json::to_string(plan)?;
+        let now = unix_time_seconds();
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO jobs (job_id, source_path, status, revision, created_at, updated_at)
+             VALUES (?1, ?2, 'draft', ?3, ?4, ?4)
+             ON CONFLICT(job_id) DO UPDATE SET
+               source_path = excluded.source_path,
+               revision = excluded.revision,
+               updated_at = excluded.updated_at",
+            params![plan.job_id, plan.source_path, plan.revision, now],
+        )?;
+        transaction.execute(
+            "INSERT INTO plans (job_id, schema_version, revision, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(job_id) DO UPDATE SET
+               schema_version = excluded.schema_version,
+               revision = excluded.revision,
+               payload_json = excluded.payload_json,
+               updated_at = excluded.updated_at",
+            params![
+                plan.job_id,
+                plan.schema_version,
+                plan.revision,
+                payload,
+                now
+            ],
+        )?;
+
+        let mut records = Vec::with_capacity(2);
+        for artifact in &artifacts {
+            records.push(insert_artifact(&transaction, &plan.job_id, artifact, now)?);
+        }
+        transaction.execute(
+            "UPDATE jobs SET status = ?2, updated_at = ?3 WHERE job_id = ?1",
+            params![plan.job_id, status, now],
+        )?;
+        transaction.commit()?;
+        Ok(records)
+    }
+
+    pub fn list_artifacts(&self, job_id: &str) -> Result<Vec<ArtifactRecord>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, job_id, kind, path, size_bytes, sha256, verified, created_at
+             FROM artifacts WHERE job_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = statement.query_map([job_id], |row| {
+            Ok(ArtifactRecord {
+                id: row.get(0)?,
+                job_id: row.get(1)?,
+                kind: row.get(2)?,
+                path: row.get(3)?,
+                size_bytes: row.get::<_, i64>(4)?.max(0) as u64,
+                sha256: row.get(5)?,
+                verified: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn set_job_status(&mut self, job_id: &str, status: &str) -> Result<(), StoreError> {
+        const ALLOWED: &[&str] = &[
+            "draft",
+            "queued",
+            "running",
+            "completed",
+            "completed_with_warnings",
+            "failed",
+            "cancelled",
+            "interrupted",
+        ];
+        if !ALLOWED.contains(&status) {
+            return Err(StoreError::InvalidStatus(status.to_owned()));
+        }
+        let changed = self.connection.execute(
+            "UPDATE jobs SET status = ?2, updated_at = ?3 WHERE job_id = ?1",
+            params![job_id, status, unix_time_seconds()],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::UnknownJob(job_id.to_owned()));
+        }
+        Ok(())
+    }
+
+    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.connection.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, unix_time_seconds()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.connection
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    fn migrate(&mut self) -> Result<(), StoreError> {
+        let current: i64 = self
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if current > SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchema(current));
+        }
+        if current == 0 {
+            let transaction = self.connection.transaction()?;
+            transaction.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE jobs (
+                    job_id TEXT PRIMARY KEY NOT NULL,
+                    source_path TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    revision INTEGER NOT NULL CHECK (revision >= 0),
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE plans (
+                    job_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    schema_version INTEGER NOT NULL,
+                    revision INTEGER NOT NULL CHECK (revision >= 0),
+                    payload_json TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE artifacts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+                    sha256 TEXT,
+                    verified INTEGER NOT NULL CHECK (verified IN (0, 1)),
+                    created_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX artifacts_job_idx ON artifacts(job_id, id);
+                 CREATE TABLE settings (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );",
+            )?;
+            transaction.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION, unix_time_seconds()],
+            )?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.commit()?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_export_artifacts(
+    artifacts: &[ArtifactMetadata; 2],
+    status: &str,
+) -> Result<(), StoreError> {
+    let has_video = artifacts.iter().filter(|item| item.kind == "video").count() == 1;
+    let has_subtitle = artifacts
+        .iter()
+        .filter(|item| item.kind == "subtitle")
+        .count()
+        == 1;
+    if !has_video || !has_subtitle {
+        return Err(StoreError::InvalidArtifact(
+            "completion requires one video and one subtitle artifact".to_owned(),
+        ));
+    }
+    if status == "completed" && artifacts.iter().any(|item| !item.verified) {
+        return Err(StoreError::InvalidArtifact(
+            "completed status requires both artifacts to be verified".to_owned(),
+        ));
+    }
+    for artifact in artifacts {
+        if artifact.path.trim().is_empty() {
+            return Err(StoreError::InvalidArtifact(format!(
+                "{} artifact path must not be empty",
+                artifact.kind
+            )));
+        }
+        if artifact.size_bytes > i64::MAX as u64 {
+            return Err(StoreError::InvalidArtifact(format!(
+                "{} artifact size exceeds SQLite's integer range",
+                artifact.kind
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn insert_artifact(
+    transaction: &rusqlite::Transaction<'_>,
+    job_id: &str,
+    artifact: &ArtifactMetadata,
+    now: i64,
+) -> Result<ArtifactRecord, rusqlite::Error> {
+    transaction.execute(
+        "INSERT INTO artifacts (job_id, kind, path, size_bytes, sha256, verified, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            job_id,
+            artifact.kind,
+            artifact.path,
+            artifact.size_bytes,
+            artifact.sha256,
+            artifact.verified,
+            now
+        ],
+    )?;
+    Ok(ArtifactRecord {
+        id: transaction.last_insert_rowid(),
+        job_id: job_id.to_owned(),
+        kind: artifact.kind.clone(),
+        path: artifact.path.clone(),
+        size_bytes: artifact.size_bytes,
+        sha256: artifact.sha256.clone(),
+        verified: artifact.verified,
+        created_at: now,
+    })
+}
+
+fn unix_time_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smartcut_core::{SubtitleCue, TimeBase, TimeRange};
+
+    fn plan(job_id: &str) -> EditPlan {
+        EditPlan {
+            schema_version: 1,
+            job_id: job_id.into(),
+            source_path: "素材/input.mp4".into(),
+            time_base: TimeBase::MILLISECONDS,
+            source_duration_ticks: 5_000,
+            revision: 2,
+            keep: vec![TimeRange::new(0, 5_000)],
+            subtitles: vec![SubtitleCue::new(100, 900, "测试")],
+            output_path: Some("output.mp4".into()),
+            srt_path: Some("output.srt".into()),
+        }
+    }
+
+    fn export_artifacts(video_verified: bool, subtitle_verified: bool) -> [ArtifactMetadata; 2] {
+        [
+            ArtifactMetadata {
+                kind: "video".into(),
+                path: "deliveries/剪辑.mp4".into(),
+                size_bytes: 12_345,
+                sha256: Some("video-hash".into()),
+                verified: video_verified,
+            },
+            ArtifactMetadata {
+                kind: "subtitle".into(),
+                path: "deliveries/剪辑.srt".into(),
+                size_bytes: 321,
+                sha256: Some("subtitle-hash".into()),
+                verified: subtitle_verified,
+            },
+        ]
+    }
+
+    #[test]
+    fn saves_and_restores_a_plan_and_jobs() {
+        let mut store = Store::open(":memory:").unwrap();
+        store.save_draft(&plan("job-a")).unwrap();
+        assert_eq!(store.load_plan("job-a").unwrap(), Some(plan("job-a")));
+        let jobs = store.list_jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, "draft");
+        assert_eq!(jobs[0].revision, 2);
+    }
+
+    #[test]
+    fn stores_settings_and_verified_artifacts() {
+        let mut store = Store::open(":memory:").unwrap();
+        store.save_draft(&plan("job-b")).unwrap();
+        store
+            .set_setting("ffmpeg_path", "C:\\media tools\\ffmpeg.exe")
+            .unwrap();
+        assert_eq!(
+            store.get_setting("ffmpeg_path").unwrap().as_deref(),
+            Some("C:\\media tools\\ffmpeg.exe")
+        );
+        let artifact = store
+            .record_artifact("job-b", "video", "output.mp4", 42, Some("abc"), true)
+            .unwrap();
+        assert!(artifact.verified);
+        assert_eq!(store.list_artifacts("job-b").unwrap(), vec![artifact]);
+    }
+
+    #[test]
+    fn complete_export_creates_unknown_job_and_commits_plan_artifacts_and_status() {
+        let mut store = Store::open(":memory:").unwrap();
+        let final_plan = plan("job-new");
+        let records = store
+            .complete_export(&final_plan, export_artifacts(true, true), "completed")
+            .unwrap();
+
+        assert_eq!(store.load_plan("job-new").unwrap(), Some(final_plan));
+        let jobs = store.list_jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, "completed");
+        assert_eq!(jobs[0].revision, 2);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].kind, "video");
+        assert_eq!(records[1].kind, "subtitle");
+        assert!(records.iter().all(|record| record.verified));
+        assert_eq!(store.list_artifacts("job-new").unwrap(), records);
+    }
+
+    #[test]
+    fn complete_export_rolls_back_plan_job_and_first_artifact_if_second_fails() {
+        let mut store = Store::open(":memory:").unwrap();
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER reject_subtitle_artifact
+                 BEFORE INSERT ON artifacts WHEN NEW.kind = 'subtitle'
+                 BEGIN SELECT RAISE(ABORT, 'subtitle write rejected'); END;",
+            )
+            .unwrap();
+
+        let result = store.complete_export(
+            &plan("job-atomic"),
+            export_artifacts(true, true),
+            "completed",
+        );
+        assert!(matches!(result, Err(StoreError::Sql(_))));
+        assert!(store.load_plan("job-atomic").unwrap().is_none());
+        assert!(store.list_jobs().unwrap().is_empty());
+        assert!(store.list_artifacts("job-atomic").unwrap().is_empty());
+    }
+
+    #[test]
+    fn warnings_status_can_record_unverified_output_but_completed_cannot() {
+        let mut store = Store::open(":memory:").unwrap();
+        let rejected = store.complete_export(
+            &plan("job-unverified"),
+            export_artifacts(true, false),
+            "completed",
+        );
+        assert!(matches!(rejected, Err(StoreError::InvalidArtifact(_))));
+        assert!(store.list_jobs().unwrap().is_empty());
+
+        let records = store
+            .complete_export(
+                &plan("job-warning"),
+                export_artifacts(true, false),
+                "completed_with_warnings",
+            )
+            .unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(records[0].verified);
+        assert!(!records[1].verified);
+        assert_eq!(
+            store.list_jobs().unwrap()[0].status,
+            "completed_with_warnings"
+        );
+        assert_eq!(store.list_artifacts("job-warning").unwrap(), records);
+    }
+}

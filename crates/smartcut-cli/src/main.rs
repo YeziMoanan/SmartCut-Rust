@@ -1,0 +1,343 @@
+mod media;
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use smartcut_core::{EditPlan, SubtitleCue, TimeBase, TimeRange};
+use smartcut_store::Store;
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlanFile {
+    pub(crate) schema_version: u32,
+    pub(crate) job_id: Option<String>,
+    pub(crate) source_path: PathBuf,
+    pub(crate) duration_seconds: f64,
+    pub(crate) output_path: Option<PathBuf>,
+    pub(crate) srt_path: Option<PathBuf>,
+    pub(crate) keep: Vec<SecondsRange>,
+    pub(crate) subtitles: Vec<SecondsCue>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SecondsRange {
+    pub(crate) start_seconds: f64,
+    pub(crate) end_seconds: f64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SecondsCue {
+    pub(crate) start_seconds: f64,
+    pub(crate) end_seconds: f64,
+    pub(crate) text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CliPlan {
+    schema_version: u32,
+    job_id: String,
+    source_path: String,
+    duration_seconds: f64,
+    output_path: Option<String>,
+    srt_path: Option<String>,
+    keep: Vec<SecondsRangeOut>,
+    subtitles: Vec<SecondsCueOut>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SecondsRangeOut {
+    start_seconds: f64,
+    end_seconds: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SecondsCueOut {
+    start_seconds: f64,
+    end_seconds: f64,
+    text: String,
+}
+
+fn main() {
+    if let Err(error) = run() {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": false,
+                "error": { "code": error_code(&error), "message": format!("{error:#}") }
+            })
+        );
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<()> {
+    let mut args = env::args().skip(1).collect::<Vec<_>>();
+    let Some(command) = args.first().cloned() else {
+        print_help();
+        return Ok(());
+    };
+    args.remove(0);
+    let options = parse_options(args)?;
+    match command.as_str() {
+        "--help" | "-h" | "help" => print_help(),
+        "diagnostics" => media::diagnostics(&options)?,
+        "probe" => media::probe_command(&options)?,
+        "save-plan" => save_plan(&options)?,
+        "list-jobs" => list_jobs()?,
+        "load-plan" => load_plan(&options)?,
+        "set-tools" => set_tools(&options)?,
+        "export" => media::export(&options, parse_plan_file, store)?,
+        other => bail!("未知命令: {other}。运行 smartcut-cli --help 查看用法。"),
+    }
+    Ok(())
+}
+
+fn print_help() {
+    println!(
+        "SmartCut CLI {}\n\
+         用法:\n\
+         smartcut-cli diagnostics [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
+         smartcut-cli probe --input FILE [--ffprobe PATH] [--json]\n\
+         smartcut-cli save-plan --plan FILE [--json]\n\
+         smartcut-cli list-jobs [--json]\n\
+         smartcut-cli load-plan --id JOB_ID [--json]\n\
+         smartcut-cli set-tools [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
+         smartcut-cli export --plan FILE [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
+         FFmpeg 与 ffprobe 由用户独立安装。本程序不会修改系统 PATH。",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn parse_options(args: Vec<String>) -> Result<BTreeMap<String, String>> {
+    let mut options = BTreeMap::new();
+    let mut iter = args.into_iter();
+    while let Some(argument) = iter.next() {
+        if !argument.starts_with('-') {
+            bail!("无法识别的参数: {argument}");
+        }
+        let key = argument.trim_start_matches('-').to_owned();
+        if key == "json" {
+            options.insert(key, "true".to_owned());
+        } else {
+            let value = iter
+                .next()
+                .with_context(|| format!("参数 --{key} 缺少值"))?;
+            options.insert(key, value);
+        }
+    }
+    Ok(options)
+}
+
+pub(crate) fn option<'a>(options: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str> {
+    options
+        .get(key)
+        .map(String::as_str)
+        .with_context(|| format!("缺少参数 --{key}"))
+}
+
+fn error_code(error: &anyhow::Error) -> &'static str {
+    let message = format!("{error:#}").to_ascii_lowercase();
+    if message.contains("任务已取消") {
+        "cancelled"
+    } else if message.contains("找不到 ffmpeg")
+        || message.contains("找不到 ffprobe")
+        || message.contains("无法启动 ffmpeg")
+        || message.contains("无法启动 ffprobe")
+    {
+        "media_tool_unavailable"
+    } else if message.contains("计划") || message.contains("区间") {
+        "invalid_edit_plan"
+    } else if message.contains("不存在") || message.contains("not found") {
+        "file_not_found"
+    } else {
+        "operation_failed"
+    }
+}
+
+pub(crate) fn store() -> Result<Store> {
+    let path = if let Some(path) = env::var_os("SMARTCUT_DATABASE") {
+        PathBuf::from(path)
+    } else {
+        match env::var_os("LOCALAPPDATA") {
+            Some(base) => PathBuf::from(base).join("SmartCut-Rust").join("state.db"),
+            None => env::current_dir()?.join("local-data").join("state.db"),
+        }
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建状态目录 {}", parent.display()))?;
+    }
+    Store::open(path).context("无法打开任务数据库")
+}
+
+pub(crate) fn parse_plan_file(path: &Path) -> Result<(PlanFile, EditPlan)> {
+    let data = fs::read(path).with_context(|| format!("无法读取剪辑计划 {}", path.display()))?;
+    let mut request: PlanFile = serde_json::from_slice(&data).context("剪辑计划 JSON 格式错误")?;
+    if request.schema_version != SCHEMA_VERSION {
+        bail!("不支持剪辑计划版本 {}", request.schema_version);
+    }
+    if request
+        .job_id
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        request.job_id = Some(new_job_id());
+    }
+    let plan = to_core_plan(&request)?;
+    plan.validate()
+        .map_err(|error| anyhow!("剪辑计划校验失败: {error}"))?;
+    Ok((request, plan))
+}
+
+fn to_core_plan(request: &PlanFile) -> Result<EditPlan> {
+    let keep = request
+        .keep
+        .iter()
+        .map(|range| {
+            Ok(TimeRange {
+                start: seconds_to_ticks(range.start_seconds)?,
+                end: seconds_to_ticks(range.end_seconds)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let subtitles = request
+        .subtitles
+        .iter()
+        .map(|cue| {
+            Ok(SubtitleCue {
+                start: seconds_to_ticks(cue.start_seconds)?,
+                end: seconds_to_ticks(cue.end_seconds)?,
+                text: cue.text.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(EditPlan {
+        schema_version: SCHEMA_VERSION,
+        job_id: request.job_id.clone().unwrap_or_default(),
+        source_path: request.source_path.to_string_lossy().into_owned(),
+        time_base: TimeBase {
+            numerator: 1,
+            denominator: 1000,
+        },
+        source_duration_ticks: seconds_to_ticks(request.duration_seconds)?,
+        revision: 1,
+        keep,
+        subtitles,
+        output_path: request
+            .output_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        srt_path: request
+            .srt_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+    })
+}
+
+fn seconds_to_ticks(seconds: f64) -> Result<i64> {
+    if !seconds.is_finite() || seconds < 0.0 {
+        bail!("剪辑计划中出现无效时间: {seconds}");
+    }
+    let ticks = (seconds * 1000.0).round();
+    if ticks > i64::MAX as f64 {
+        bail!("剪辑时间超出支持范围");
+    }
+    Ok(ticks as i64)
+}
+
+fn from_core_plan(plan: &EditPlan, output: Option<PathBuf>, srt: Option<PathBuf>) -> CliPlan {
+    CliPlan {
+        schema_version: plan.schema_version,
+        job_id: plan.job_id.clone(),
+        source_path: plan.source_path.clone(),
+        duration_seconds: plan.time_base.ticks_to_seconds(plan.source_duration_ticks),
+        output_path: output
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| plan.output_path.clone()),
+        srt_path: srt
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| plan.srt_path.clone()),
+        keep: plan
+            .keep
+            .iter()
+            .map(|r| SecondsRangeOut {
+                start_seconds: plan.time_base.ticks_to_seconds(r.start),
+                end_seconds: plan.time_base.ticks_to_seconds(r.end),
+            })
+            .collect(),
+        subtitles: plan
+            .subtitles
+            .iter()
+            .map(|cue| SecondsCueOut {
+                start_seconds: plan.time_base.ticks_to_seconds(cue.start),
+                end_seconds: plan.time_base.ticks_to_seconds(cue.end),
+                text: cue.text.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn new_job_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    format!("job-{millis}-{}", std::process::id())
+}
+
+fn save_plan(options: &BTreeMap<String, String>) -> Result<()> {
+    let path = PathBuf::from(option(options, "plan")?);
+    let (request, plan) = parse_plan_file(&path)?;
+    store()?.save_draft(&plan).context("无法保存任务草稿")?;
+    let plan_json = from_core_plan(&plan, request.output_path, request.srt_path);
+    println!(
+        "{}",
+        serde_json::json!({ "ok": true, "jobId": plan.job_id, "plan": plan_json })
+    );
+    Ok(())
+}
+
+fn list_jobs() -> Result<()> {
+    let jobs = store()?.list_jobs().context("无法读取最近任务")?;
+    println!("{}", serde_json::json!({ "ok": true, "jobs": jobs }));
+    Ok(())
+}
+
+fn load_plan(options: &BTreeMap<String, String>) -> Result<()> {
+    let id = option(options, "id")?;
+    let plan = store()?
+        .load_plan(id)
+        .context("读取任务计划失败")?
+        .context("未找到该任务")?;
+    println!(
+        "{}",
+        serde_json::json!({ "ok": true, "plan": from_core_plan(&plan, None, None) })
+    );
+    Ok(())
+}
+
+fn set_tools(options: &BTreeMap<String, String>) -> Result<()> {
+    let mut database = store()?;
+    for (argument, setting) in [("ffmpeg", "ffmpeg_path"), ("ffprobe", "ffprobe_path")] {
+        if let Some(value) = options.get(argument) {
+            database
+                .set_setting(setting, value)
+                .with_context(|| format!("无法保存设置 {setting}"))?;
+        }
+    }
+    println!("{}", serde_json::json!({ "ok": true }));
+    Ok(())
+}

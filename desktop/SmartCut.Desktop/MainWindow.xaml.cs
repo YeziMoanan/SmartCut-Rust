@@ -1,0 +1,1387 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+using Microsoft.Win32;
+using SmartCut.Desktop.Models;
+using SmartCut.Desktop.Services;
+
+namespace SmartCut.Desktop;
+
+public partial class MainWindow : Window
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
+    };
+
+    public ObservableCollection<KeepSegment> Keeps { get; } = [];
+    public ObservableCollection<SubtitleDraft> Subtitles { get; } = [];
+
+    private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
+    private readonly SemaphoreSlim _draftSaveLock = new(1, 1);
+    private CancellationTokenSource? _exportCancellation;
+    private Task? _activeExportTask;
+    private string? _sourcePath;
+    private string? _jobId;
+    private double _durationSeconds;
+    private bool _mediaOpened;
+    private bool _isClosing;
+    private bool _closePending;
+    private bool _allowClose;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        DataContext = this;
+        _previewTimer.Tick += (_, _) => UpdatePreviewTime();
+    }
+
+    private async void Window_Loaded(object sender, RoutedEventArgs e)
+    {
+        await RefreshDiagnosticsAsync(restoreConfiguredPaths: true);
+        await RefreshJobsAsync();
+    }
+
+    private async void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        if (_allowClose)
+        {
+            _isClosing = true;
+            StopPreview();
+            return;
+        }
+
+        if (_closePending)
+        {
+            e.Cancel = true;
+            return;
+        }
+
+        if (_activeExportTask is { IsCompleted: false } activeExport)
+        {
+            e.Cancel = true;
+            _closePending = true;
+            _isClosing = true;
+            ExportStatusText.Text = "正在取消导出并等待 Rust 核心退出…";
+            _exportCancellation?.Cancel();
+            StopPreview();
+            try
+            {
+                await activeExport;
+            }
+            catch (Exception ex)
+            {
+                ExportStatusText.Text = $"导出停止时遇到错误：{ex.Message}";
+            }
+            finally
+            {
+                _allowClose = true;
+                Close();
+            }
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_sourcePath))
+        {
+            e.Cancel = true;
+            _closePending = true;
+            SetExportEditingEnabled(false);
+            CommitGridEdits();
+            BottomStatusText.Text = "正在保存剪辑草稿…";
+            var draftSaved = await SaveDraftQuietlyAsync();
+            if (!draftSaved)
+            {
+                _closePending = false;
+                SetExportEditingEnabled(true);
+                var choice = MessageBox.Show(
+                    this,
+                    "最近的剪辑修改未能保存到任务库。仍要关闭窗口吗？",
+                    "草稿未保存",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+                if (choice != MessageBoxResult.Yes)
+                {
+                    BottomStatusText.Text = "草稿未保存；请检查数据库后重试。";
+                    return;
+                }
+            }
+            _isClosing = true;
+            _allowClose = true;
+            Close();
+            return;
+        }
+
+        _isClosing = true;
+        StopPreview();
+    }
+
+    private void StopPreview()
+    {
+        _previewTimer.Stop();
+        try { PreviewElement.Stop(); } catch (InvalidOperationException) { }
+    }
+
+    private async void Import_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "选择要剪辑的视频",
+            Filter = "视频文件|*.mp4;*.mkv;*.mov;*.avi;*.webm;*.m4v;*.ts;*.mts|所有文件|*.*",
+            CheckFileExists = true,
+            Multiselect = false,
+        };
+        if (dialog.ShowDialog(this) == true)
+            await ImportMediaAsync(dialog.FileName);
+    }
+
+    private async Task<bool> ImportMediaAsync(string path)
+    {
+        if (!File.Exists(path))
+        {
+            ShowError("找不到素材", $"文件不存在：\n{path}");
+            return false;
+        }
+
+        SetStatus("正在读取媒体流…");
+        try
+        {
+            var args = WithToolPaths(["probe", "--input", path, "--json"]);
+            var result = await RunCliAsync(args, CancellationToken.None);
+            using var document = ParseLastJson(result);
+            if (result.ExitCode != 0 || document is null || !ReadOk(document.RootElement))
+            {
+                ShowCliFailure("无法读取这段视频", result, document);
+                return false;
+            }
+
+            var root = document.RootElement;
+            var media = FindObject(root, "media") ?? root;
+            var sourcePath = Path.GetFullPath(path);
+            var durationSeconds = FindDouble(media, "durationSeconds", "duration_seconds", "duration")
+                                  ?? FindDouble(root, "durationSeconds", "duration_seconds", "duration")
+                                  ?? 0;
+            if (!double.IsFinite(durationSeconds) || durationSeconds <= 0)
+            {
+                ShowError("媒体信息不完整", "探测结果没有有效的视频时长，请检查素材后重试。");
+                return false;
+            }
+            var previewUri = new Uri(sourcePath, UriKind.Absolute);
+            var mediaInfo = BuildMediaInfo(media, durationSeconds);
+            var audioTracks = ReadTrackLabels(media, audio: true);
+            var outputDirectory = Path.GetDirectoryName(sourcePath) ?? Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
+            var outputStem = Path.GetFileNameWithoutExtension(sourcePath) + "_剪辑";
+
+            _sourcePath = sourcePath;
+            _durationSeconds = durationSeconds;
+            _jobId = null;
+            HeaderProjectName.Text = Path.GetFileName(path);
+            SidebarMediaName.Text = Path.GetFileName(path);
+            SidebarMediaMeta.Text = FormatDuration(_durationSeconds);
+            MediaNameText.Text = Path.GetFileName(path);
+            MediaInfoText.Text = mediaInfo;
+            AudioTracksList.ItemsSource = audioTracks;
+
+            Keeps.Clear();
+            if (_durationSeconds > 0)
+                Keeps.Add(new KeepSegment { Number = 1, StartSeconds = 0, EndSeconds = _durationSeconds });
+            Subtitles.Clear();
+            RefreshKeepSummary();
+
+            OutputPathBox.Text = Path.Combine(outputDirectory, outputStem + ".mp4");
+
+            PreviewElement.Stop();
+            _mediaOpened = false;
+            PreviewElement.Source = previewUri;
+            PreviewEmptyState.Visibility = Visibility.Collapsed;
+            SeekSlider.Maximum = Math.Max(1, _durationSeconds);
+            SeekSlider.Value = 0;
+            UpdatePreviewTime();
+            SetStatus($"已载入 {Path.GetFileName(path)}，{FormatDuration(_durationSeconds)}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            SetStatus("读取素材失败");
+            ShowError("导入失败", ex.Message);
+            return false;
+        }
+    }
+
+    private async void RefreshDiagnostics_Click(object sender, RoutedEventArgs e) => await RefreshDiagnosticsAsync(restoreConfiguredPaths: true);
+
+    private async Task RefreshDiagnosticsAsync(bool restoreConfiguredPaths = false)
+    {
+        if (!TryGetCli(out var cliPath))
+        {
+            ToolStatusDot.Fill = new SolidColorBrush(Color.FromRgb(217, 148, 49));
+            ToolStatusText.Text = "等待 Rust 核心";
+            ToolDetailText.Text = "未找到 smartcut-cli.exe。开发运行前请在仓库根目录执行 cargo build -p smartcut-cli。";
+            SetStatus("Rust CLI 尚未构建");
+            return;
+        }
+
+        SetStatus("正在检查 FFmpeg 与 ffprobe…");
+        try
+        {
+            var result = await RunCliAsync(["diagnostics", "--json"], CancellationToken.None);
+            var document = ParseLastJson(result);
+            if (document is null || result.ExitCode != 0)
+            {
+                ToolStatusText.Text = "诊断读取失败";
+                ToolDetailText.Text = result.Error.LastOrDefault() ?? "Rust 核心没有返回有效诊断。";
+                SetStatus("媒体工具诊断失败");
+                return;
+            }
+
+            var root = document.RootElement;
+            if (restoreConfiguredPaths)
+            {
+                FfmpegPathBox.Text = FindConfiguredToolPath(root, "ffmpeg") ?? string.Empty;
+                FfprobePathBox.Text = FindConfiguredToolPath(root, "ffprobe") ?? string.Empty;
+            }
+            var hasFfmpeg = FindToolAvailable(root, "ffmpeg");
+            var hasFfprobe = FindToolAvailable(root, "ffprobe");
+            if (hasFfmpeg && hasFfprobe)
+            {
+                ToolStatusDot.Fill = new SolidColorBrush(Color.FromRgb(54, 166, 111));
+                ToolStatusText.Text = "媒体工具就绪";
+                ToolDetailText.Text = $"ffmpeg：{ResolveToolLabel(root, "ffmpeg")}\nffprobe：{ResolveToolLabel(root, "ffprobe")}";
+                ToolDetailText.Foreground = new SolidColorBrush(Color.FromRgb(75, 126, 95));
+            }
+            else
+            {
+                ToolStatusDot.Fill = new SolidColorBrush(Color.FromRgb(217, 148, 49));
+                ToolStatusText.Text = hasFfmpeg || hasFfprobe ? "工具配置不完整" : "需要配置工具";
+                ToolDetailText.Text = "导入与手动编辑可继续。导出前请配置 ffmpeg.exe 和 ffprobe.exe，或打开 FFmpeg 官方下载页。";
+                ToolDetailText.Foreground = new SolidColorBrush(Color.FromRgb(138, 106, 52));
+            }
+            SetStatus("媒体工具诊断完成");
+        }
+        catch (Exception ex)
+        {
+            ToolStatusText.Text = "诊断不可用";
+            ToolDetailText.Text = ex.Message;
+            SetStatus("媒体工具诊断失败");
+        }
+    }
+
+    private async void AddKeep_Click(object sender, RoutedEventArgs e)
+    {
+        if (_durationSeconds <= 0)
+        {
+            SetStatus("先导入并探测视频，才能添加保留区间");
+            return;
+        }
+
+        var start = Math.Clamp(SeekSlider.Value, 0, Math.Max(0, _durationSeconds - 0.1));
+        var end = Math.Min(_durationSeconds, start + 5);
+        if (end - start < 0.1)
+        {
+            start = Math.Max(0, _durationSeconds - 5);
+            end = _durationSeconds;
+        }
+        Keeps.Add(new KeepSegment { Number = Keeps.Count + 1, StartSeconds = start, EndSeconds = end });
+        await SaveDraftQuietlyAsync();
+        RefreshKeepSummary();
+    }
+
+    private async void RemoveKeep_Click(object sender, RoutedEventArgs e)
+    {
+        if (KeepGrid.SelectedItem is not KeepSegment selected)
+        {
+            SetStatus("选择一个保留区间后再移除");
+            return;
+        }
+        Keeps.Remove(selected);
+        RenumberKeeps();
+        RefreshKeepSummary();
+        await SaveDraftQuietlyAsync();
+    }
+
+    private async void KeepAll_Click(object sender, RoutedEventArgs e)
+    {
+        if (_durationSeconds <= 0) return;
+        Keeps.Clear();
+        Keeps.Add(new KeepSegment { Number = 1, StartSeconds = 0, EndSeconds = _durationSeconds });
+        RefreshKeepSummary();
+        await SaveDraftQuietlyAsync();
+    }
+
+    private async void KeepGrid_CellEditEnding(object sender, DataGridCellEditEndingEventArgs e)
+    {
+        await Dispatcher.InvokeAsync(() =>
+        {
+            KeepGrid.CommitEdit(DataGridEditingUnit.Row, true);
+            RefreshKeepSummary();
+        }, DispatcherPriority.Background);
+        await SaveDraftQuietlyAsync();
+    }
+
+    private void KeepGrid_BeginningEdit(object sender, DataGridBeginningEditEventArgs e)
+    {
+        if (e.Column.DisplayIndex is 1 or 2)
+            SeekSlider.Value = Math.Clamp(((KeepSegment)e.Row.Item).StartSeconds, 0, SeekSlider.Maximum);
+    }
+
+    private async void AddSubtitle_Click(object sender, RoutedEventArgs e)
+    {
+        if (_durationSeconds <= 0)
+        {
+            SetStatus("先导入并探测视频，才能添加字幕");
+            return;
+        }
+        var start = Math.Clamp(SeekSlider.Value, 0, Math.Max(0, _durationSeconds - 0.1));
+        var end = Math.Min(_durationSeconds, start + 3);
+        if (end - start < 0.1) { start = Math.Max(0, _durationSeconds - 3); end = _durationSeconds; }
+        var subtitle = new SubtitleDraft { StartSeconds = start, EndSeconds = end, Text = "" };
+        Subtitles.Add(subtitle);
+        SortSubtitles();
+        SubtitleGrid.SelectedItem = subtitle;
+        SubtitleGrid.CurrentCell = new DataGridCellInfo(subtitle, SubtitleGrid.Columns[2]);
+        SubtitleGrid.ScrollIntoView(subtitle);
+        SubtitleGrid.Focus();
+        SubtitleGrid.BeginEdit();
+        await SaveDraftQuietlyAsync();
+    }
+
+    private async void SubtitleGrid_CellEditEnding(object sender, DataGridCellEditEndingEventArgs e)
+    {
+        await Dispatcher.InvokeAsync(SortSubtitles, DispatcherPriority.Background);
+        await SaveDraftQuietlyAsync();
+    }
+
+    private void SortSubtitles()
+    {
+        var ordered = Subtitles.OrderBy(subtitle => subtitle.StartSeconds)
+            .ThenBy(subtitle => subtitle.EndSeconds)
+            .ToArray();
+        for (var targetIndex = 0; targetIndex < ordered.Length; targetIndex++)
+        {
+            var currentIndex = Subtitles.IndexOf(ordered[targetIndex]);
+            if (currentIndex != targetIndex)
+                Subtitles.Move(currentIndex, targetIndex);
+        }
+    }
+
+    private async void RemoveSubtitle_Click(object sender, RoutedEventArgs e)
+    {
+        if (SubtitleGrid.SelectedItem is not SubtitleDraft selected)
+        {
+            SetStatus("选择一条字幕后再移除");
+            return;
+        }
+        Subtitles.Remove(selected);
+        await SaveDraftQuietlyAsync();
+    }
+
+    private async void ChooseFfmpeg_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = NewExecutableDialog("选择 ffmpeg.exe");
+        if (dialog.ShowDialog(this) == true)
+        {
+            FfmpegPathBox.Text = dialog.FileName;
+            if (string.IsNullOrWhiteSpace(FfprobePathBox.Text))
+            {
+                var sibling = Path.Combine(Path.GetDirectoryName(dialog.FileName) ?? "", "ffprobe.exe");
+                if (File.Exists(sibling)) FfprobePathBox.Text = sibling;
+            }
+            await PersistToolSettingsAsync();
+        }
+    }
+
+    private async void ChooseFfprobe_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = NewExecutableDialog("选择 ffprobe.exe");
+        if (dialog.ShowDialog(this) == true)
+        {
+            FfprobePathBox.Text = dialog.FileName;
+            if (string.IsNullOrWhiteSpace(FfmpegPathBox.Text))
+            {
+                var sibling = Path.Combine(Path.GetDirectoryName(dialog.FileName) ?? "", "ffmpeg.exe");
+                if (File.Exists(sibling)) FfmpegPathBox.Text = sibling;
+            }
+            await PersistToolSettingsAsync();
+        }
+    }
+
+    private async void SaveTools_Click(object sender, RoutedEventArgs e)
+    {
+        await PersistToolSettingsAsync();
+    }
+
+    private void OpenFfmpegSite_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("https://ffmpeg.org/download.html") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            ShowError("无法打开浏览器", ex.Message);
+        }
+    }
+
+    private void FocusTools_Click(object sender, RoutedEventArgs e)
+    {
+        ToolsCard.BringIntoView();
+        FfmpegPathBox.Focus();
+    }
+
+    private void ChooseOutput_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "选择 MP4 成片位置",
+            Filter = "MP4 视频|*.mp4",
+            DefaultExt = ".mp4",
+            AddExtension = true,
+            OverwritePrompt = true,
+            FileName = string.IsNullOrWhiteSpace(OutputPathBox.Text) ? "剪辑成片.mp4" : Path.GetFileName(OutputPathBox.Text),
+            InitialDirectory = _sourcePath is null ? Environment.GetFolderPath(Environment.SpecialFolder.MyVideos) : Path.GetDirectoryName(_sourcePath),
+        };
+        if (dialog.ShowDialog(this) == true)
+        {
+            OutputPathBox.Text = dialog.FileName;
+            SetStatus($"导出位置：{dialog.FileName}");
+        }
+    }
+
+    private async void Export_Click(object sender, RoutedEventArgs e)
+    {
+        if (_activeExportTask is not null) return;
+        var activeExport = ExportAsync();
+        _activeExportTask = activeExport;
+        try
+        {
+            await activeExport;
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosing)
+                ShowError("导出遇到错误", ex.Message);
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeExportTask, activeExport))
+                _activeExportTask = null;
+        }
+    }
+
+    private async Task ExportAsync()
+    {
+        if (!TryValidatePlan(out var validationMessage))
+        {
+            ShowError("剪辑计划需要调整", validationMessage);
+            return;
+        }
+
+        var outputPath = OutputPathBox.Text.Trim();
+        var srtPath = Path.ChangeExtension(outputPath, ".srt");
+        var outputDirectory = Path.GetDirectoryName(outputPath);
+        if (string.IsNullOrWhiteSpace(outputDirectory) || !Directory.Exists(outputDirectory))
+        {
+            ShowError("输出目录不存在", "请选择一个已经存在且可写入的文件夹。");
+            return;
+        }
+        if (!File.Exists(FfmpegPathBox.Text.Trim()) && !string.IsNullOrWhiteSpace(FfmpegPathBox.Text))
+        {
+            ShowError("找不到 ffmpeg.exe", "检查媒体工具路径，或重新选择 ffmpeg.exe。");
+            return;
+        }
+
+        _exportCancellation = new CancellationTokenSource();
+        var cancellationToken = _exportCancellation.Token;
+        ExportButton.IsEnabled = false;
+        CancelExportButton.IsEnabled = true;
+        SetExportEditingEnabled(false);
+        ExportProgress.Visibility = Visibility.Visible;
+        ExportProgress.Value = 0;
+        ExportStatusText.Text = "正在保存剪辑计划…";
+        SetStatus("已提交剪辑计划");
+
+        var exportSucceeded = false;
+        try
+        {
+            string planPath;
+            CliResult export;
+            await _draftSaveLock.WaitAsync(cancellationToken);
+            try
+            {
+                CommitGridEdits();
+                planPath = await WritePlanFileAsync(outputPath, srtPath);
+                var save = await RunCliAsync(WithToolPaths(["save-plan", "--plan", planPath, "--json"]), cancellationToken);
+                using var saveDoc = ParseLastJson(save);
+                if (save.ExitCode != 0 || saveDoc is null || !ReadOk(saveDoc.RootElement))
+                {
+                    ShowCliFailure("无法保存剪辑计划", save, saveDoc);
+                    return;
+                }
+                _jobId = FindString(saveDoc.RootElement, "jobId", "job_id", "id") ?? _jobId;
+                planPath = await WritePlanFileAsync(outputPath, srtPath);
+
+                ExportStatusText.Text = "正在导出视频和字幕…";
+                export = await RunCliAsync(
+                    WithToolPaths(["export", "--plan", planPath, "--json"]),
+                    cancellationToken,
+                    HandleProgressLine);
+            }
+            finally
+            {
+                _draftSaveLock.Release();
+            }
+
+            using var exportDoc = ParseLastJson(export);
+            if (export.ExitCode != 0 || exportDoc is null || !ReadOk(exportDoc.RootElement))
+            {
+                ShowCliFailure("导出未完成", export, exportDoc);
+                ExportStatusText.Text = "导出未完成；任务计划已保留，可调整后重试。";
+                return;
+            }
+
+            exportSucceeded = true;
+            ExportProgress.Value = 100;
+            var warnings = ReadExportWarnings(exportDoc.RootElement);
+            ExportStatusText.Text = warnings.Length == 0
+                ? $"导出完成：{Path.GetFileName(outputPath)} 与 {Path.GetFileName(srtPath)}"
+                : $"导出完成，{warnings.Length} 行字幕需要复核";
+            SetStatus(warnings.Length == 0 ? "成片与字幕已交付" : "成片已交付，字幕需复核");
+            if (!_isClosing)
+                await RefreshJobsAsync(cancellationToken);
+            var warningDetails = warnings.Length == 0
+                ? string.Empty
+                : $"\n\n需要复核：\n{string.Join("\n", warnings.Select(FormatExportWarning))}";
+            if (warnings.Length > 0)
+                FocusSubtitleWarning(warnings[0]);
+            if (!_isClosing)
+            {
+                MessageBox.Show(this,
+                    $"MP4 与 SRT 已通过导出流程。\n\n视频：{outputPath}\n字幕：{srtPath}{warningDetails}",
+                    warnings.Length == 0 ? "导出完成" : "导出完成，需要复核字幕",
+                    MessageBoxButton.OK,
+                    warnings.Length == 0 ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (!_isClosing)
+            {
+                ExportStatusText.Text = exportSucceeded
+                    ? "导出完成；后续任务刷新已取消。"
+                    : "导出已取消。可在最近任务中恢复剪辑计划。";
+                SetStatus(exportSucceeded ? "成片与字幕已交付" : "当前导出已取消");
+                await RefreshJobsAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosing)
+            {
+                ExportStatusText.Text = "导出遇到错误，剪辑计划已保留。";
+                SetStatus("导出失败");
+                ShowError("导出遇到错误", ex.Message);
+            }
+        }
+        finally
+        {
+            _exportCancellation?.Dispose();
+            _exportCancellation = null;
+            SetExportEditingEnabled(!_isClosing);
+            ExportButton.IsEnabled = !_isClosing;
+            CancelExportButton.IsEnabled = false;
+        }
+    }
+
+    private void CancelExport_Click(object sender, RoutedEventArgs e)
+    {
+        if (_exportCancellation is null) return;
+        CancelExportButton.IsEnabled = false;
+        ExportStatusText.Text = "正在请求取消，等待 Rust 清理本次临时文件…";
+        SetStatus("正在安全停止当前导出");
+        _exportCancellation.Cancel();
+    }
+
+    private void SetExportEditingEnabled(bool enabled)
+    {
+        UIElement[] editingControls =
+        [
+            RefreshDiagnosticsButton,
+            SidebarRecentJobsButton,
+            SidebarToolsButton,
+            SidebarImportButton,
+            HeaderImportButton,
+            KeepAllButton,
+            RemoveKeepButton,
+            AddKeepButton,
+            KeepGrid,
+            SaveToolsButton,
+            FfmpegPathBox,
+            ChooseFfmpegButton,
+            FfprobePathBox,
+            ChooseFfprobeButton,
+            OpenFfmpegSiteButton,
+            AddSubtitleButton,
+            RemoveSubtitleButton,
+            SubtitleGrid,
+            ChooseOutputButton,
+            RefreshJobsButton,
+            JobsList,
+        ];
+        foreach (var control in editingControls)
+            control.IsEnabled = enabled;
+    }
+
+    private async void RefreshJobs_Click(object sender, RoutedEventArgs e) => await RefreshJobsAsync();
+
+    private async Task RefreshJobsAsync(CancellationToken cancellationToken = default)
+    {
+        if (_isClosing) return;
+        if (!TryGetCli(out _)) return;
+        try
+        {
+            var result = await RunCliAsync(["list-jobs", "--json"], cancellationToken);
+            using var document = ParseLastJson(result);
+            if (result.ExitCode != 0 || document is null) return;
+            var array = FindArray(document.RootElement, "jobs", "items", "tasks")
+                        ?? (document.RootElement.ValueKind == JsonValueKind.Array ? document.RootElement : default);
+            if (array.ValueKind != JsonValueKind.Array) return;
+
+            var jobs = new List<JobItem>();
+            foreach (var item in array.EnumerateArray())
+            {
+                var id = FindString(item, "jobId", "job_id", "id");
+                if (string.IsNullOrWhiteSpace(id)) continue;
+                var source = FindString(item, "sourcePath", "source_path", "title", "name") ?? "未命名任务";
+                var title = Path.GetFileName(source);
+                if (string.IsNullOrWhiteSpace(title)) title = source;
+                var state = FindString(item, "status", "state") ?? "已保存";
+                var updated = FindString(item, "updatedAt", "updated_at", "createdAt", "created_at");
+                jobs.Add(new JobItem { Id = id, Title = title, Detail = string.IsNullOrWhiteSpace(updated) ? state : $"{state} · {updated}" });
+            }
+            JobsList.ItemsSource = jobs;
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosing && ex is not OperationCanceledException)
+                SetStatus($"读取最近任务失败：{ex.Message}");
+        }
+    }
+
+    private async void JobsList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (JobsList.SelectedItem is not JobItem job) return;
+        try
+        {
+            SetStatus($"正在恢复 {job.Title}…");
+            var result = await RunCliAsync(["load-plan", "--id", job.Id, "--json"], CancellationToken.None);
+            using var document = ParseLastJson(result);
+            if (result.ExitCode != 0 || document is null || !ReadOk(document.RootElement))
+            {
+                ShowCliFailure("无法恢复任务", result, document);
+                return;
+            }
+
+            var planElement = FindObject(document.RootElement, "plan") ?? document.RootElement;
+            var plan = JsonSerializer.Deserialize<PlanDto>(planElement.GetRawText(), JsonOptions);
+            if (plan is null || string.IsNullOrWhiteSpace(plan.SourcePath))
+            {
+                ShowError("任务数据不完整", "已保存的任务没有有效素材路径。");
+                return;
+            }
+            if (!File.Exists(plan.SourcePath))
+            {
+                ShowError("素材已不可用", $"任务引用的素材文件不存在，无法恢复剪辑计划：\n{plan.SourcePath}");
+                return;
+            }
+
+            var changedSource = !string.Equals(_sourcePath, plan.SourcePath, StringComparison.OrdinalIgnoreCase);
+            if (changedSource)
+            {
+                var imported = await ImportMediaAsync(plan.SourcePath);
+                if (!imported) return;
+            }
+            _jobId = plan.JobId ?? job.Id;
+            Keeps.Clear();
+            foreach (var segment in plan.Keep.OrderBy(segment => segment.StartSeconds))
+                Keeps.Add(new KeepSegment { Number = Keeps.Count + 1, StartSeconds = segment.StartSeconds, EndSeconds = segment.EndSeconds });
+            Subtitles.Clear();
+            foreach (var subtitle in plan.Subtitles.OrderBy(item => item.StartSeconds).ThenBy(item => item.EndSeconds))
+                Subtitles.Add(new SubtitleDraft { StartSeconds = subtitle.StartSeconds, EndSeconds = subtitle.EndSeconds, Text = subtitle.Text });
+            if (!string.IsNullOrWhiteSpace(plan.OutputPath)) OutputPathBox.Text = plan.OutputPath;
+            RefreshKeepSummary();
+            SetStatus($"已恢复 {job.Title} 的剪辑计划");
+        }
+        catch (Exception ex)
+        {
+            ShowError("恢复任务失败", ex.Message);
+        }
+    }
+
+    private void JobsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (JobsList.SelectedItem is JobItem item)
+            BottomStatusText.Text = $"任务：{item.Title}";
+    }
+
+    private void Play_Click(object sender, RoutedEventArgs e)
+    {
+        if (PreviewElement.Source is null) return;
+        try
+        {
+            if (PreviewElement.CanPause && PlayButton.Content?.ToString() == "Ⅱ")
+            {
+                PreviewElement.Pause();
+                PlayButton.Content = "▶";
+                _previewTimer.Stop();
+            }
+            else
+            {
+                PreviewElement.Play();
+                PlayButton.Content = "Ⅱ";
+                _previewTimer.Start();
+            }
+        }
+        catch (InvalidOperationException ex)
+        {
+            SetStatus($"当前素材无法预览：{ex.Message}");
+        }
+    }
+
+    private void PreviewElement_MediaOpened(object sender, RoutedEventArgs e)
+    {
+        _mediaOpened = true;
+        if (PreviewElement.NaturalDuration.HasTimeSpan)
+        {
+            var mediaDuration = PreviewElement.NaturalDuration.TimeSpan.TotalSeconds;
+            if (mediaDuration > 0)
+            {
+                _durationSeconds = mediaDuration;
+                SeekSlider.Maximum = mediaDuration;
+            }
+        }
+        UpdatePreviewTime();
+        SetStatus("素材预览已就绪");
+    }
+
+    private void PreviewElement_MediaFailed(object sender, ExceptionRoutedEventArgs e)
+    {
+        _mediaOpened = false;
+        SetStatus("Windows 当前缺少此视频的预览解码器；媒体导出仍由 FFmpeg 处理");
+        PreviewEmptyState.Visibility = Visibility.Visible;
+    }
+
+    private void SeekSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_mediaOpened && PreviewElement.NaturalDuration.HasTimeSpan)
+        {
+            try { PreviewElement.Position = TimeSpan.FromSeconds(SeekSlider.Value); }
+            catch (InvalidOperationException) { }
+        }
+        UpdatePreviewTime();
+    }
+
+    private void UpdatePreviewTime()
+    {
+        var current = _mediaOpened ? PreviewElement.Position.TotalSeconds : SeekSlider.Value;
+        PreviewTimeText.Text = $"{FormatClock(current)} / {FormatClock(_durationSeconds)}";
+    }
+
+    private async Task<bool> SaveDraftQuietlyAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_sourcePath) || _durationSeconds <= 0 || _isClosing) return true;
+        await _draftSaveLock.WaitAsync();
+        try
+        {
+            if (_isClosing) return true;
+            CommitGridEdits();
+            SortSubtitles();
+            var planPath = await WritePlanFileAsync(OutputPathBox.Text, Path.ChangeExtension(OutputPathBox.Text, ".srt"));
+            var result = await RunCliAsync(WithToolPaths(["save-plan", "--plan", planPath, "--json"]), CancellationToken.None);
+            using var document = ParseLastJson(result);
+            if (result.ExitCode == 0 && document is not null && ReadOk(document.RootElement))
+            {
+                _jobId = FindString(document.RootElement, "jobId", "job_id", "id") ?? _jobId;
+                return true;
+            }
+            return false;
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosing)
+                SetStatus($"计划暂未保存到任务库：{ex.Message}");
+            return false;
+        }
+        finally
+        {
+            _draftSaveLock.Release();
+        }
+    }
+
+    private async Task<string> WritePlanFileAsync(string outputPath, string srtPath)
+    {
+        if (string.IsNullOrWhiteSpace(_sourcePath)) throw new InvalidOperationException("尚未选择素材。");
+        var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SmartCut", "staging");
+        Directory.CreateDirectory(directory);
+        var id = string.IsNullOrWhiteSpace(_jobId) ? Guid.NewGuid().ToString("N") : _jobId;
+        _jobId = id;
+        var path = Path.Combine(directory, $"plan-{id}.json");
+        var plan = new PlanDto(
+            SchemaVersion: 1,
+            JobId: id,
+            SourcePath: _sourcePath,
+            DurationSeconds: _durationSeconds,
+            OutputPath: outputPath?.Trim() ?? string.Empty,
+            SrtPath: srtPath?.Trim() ?? string.Empty,
+            Keep: Keeps.OrderBy(segment => segment.StartSeconds)
+                .Select(segment => new KeepDto(segment.StartSeconds, segment.EndSeconds)).ToArray(),
+            Subtitles: Subtitles
+                .Where(subtitle => !string.IsNullOrWhiteSpace(subtitle.Text))
+                .OrderBy(subtitle => subtitle.StartSeconds)
+                .ThenBy(subtitle => subtitle.EndSeconds)
+                .Select(subtitle => new SubtitleDto(subtitle.StartSeconds, subtitle.EndSeconds, subtitle.Text)).ToArray());
+
+        var tempPath = path + ".tmp";
+        await File.WriteAllTextAsync(tempPath, JsonSerializer.Serialize(plan, JsonOptions));
+        File.Move(tempPath, path, overwrite: true);
+        return path;
+    }
+
+    private bool TryValidatePlan(out string message)
+    {
+        CommitGridEdits();
+        SortSubtitles();
+        if (string.IsNullOrWhiteSpace(_sourcePath) || !File.Exists(_sourcePath))
+        {
+            message = "先导入一个仍然存在的视频文件。";
+            return false;
+        }
+        if (_durationSeconds <= 0)
+        {
+            message = "无法读取素材时长，请检查 ffprobe 配置后重新导入。";
+            return false;
+        }
+        if (Keeps.Count == 0)
+        {
+            message = "至少需要一个保留区间。若要保留整段，请点“整段保留”。";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(OutputPathBox.Text) || !Path.IsPathFullyQualified(OutputPathBox.Text))
+        {
+            message = "请选择成片 MP4 的保存位置。";
+            return false;
+        }
+
+        var ordered = Keeps.OrderBy(segment => segment.StartSeconds).ToArray();
+        for (var i = 0; i < ordered.Length; i++)
+        {
+            var segment = ordered[i];
+            if (!double.IsFinite(segment.StartSeconds) || !double.IsFinite(segment.EndSeconds)
+                || segment.StartSeconds < 0 || segment.EndSeconds > _durationSeconds + 0.001
+                || segment.EndSeconds <= segment.StartSeconds)
+            {
+                message = $"第 {i + 1} 个区间无效。时间需满足 0 ≤ 开始 < 结束 ≤ {_durationSeconds:F3} 秒。";
+                return false;
+            }
+            if (i > 0 && segment.StartSeconds < ordered[i - 1].EndSeconds - 0.001)
+            {
+                message = $"第 {i} 与第 {i + 1} 个区间发生重叠。请调整时间后再导出。";
+                return false;
+            }
+        }
+
+        foreach (var subtitle in Subtitles)
+        {
+            if (string.IsNullOrWhiteSpace(subtitle.Text))
+            {
+                message = "字幕内容不能为空；删除空白字幕行，或输入对应文字。";
+                return false;
+            }
+            if (!double.IsFinite(subtitle.StartSeconds) || !double.IsFinite(subtitle.EndSeconds)
+                || subtitle.StartSeconds < 0 || subtitle.EndSeconds <= subtitle.StartSeconds
+                || subtitle.EndSeconds > _durationSeconds + 0.001)
+            {
+                message = "字幕时间无效。请检查开始、结束时间，并确保它们位于素材范围内。";
+                return false;
+            }
+        }
+
+        message = string.Empty;
+        return true;
+    }
+
+    private void CommitGridEdits()
+    {
+        KeepGrid.CommitEdit(DataGridEditingUnit.Cell, true);
+        KeepGrid.CommitEdit(DataGridEditingUnit.Row, true);
+        SubtitleGrid.CommitEdit(DataGridEditingUnit.Cell, true);
+        SubtitleGrid.CommitEdit(DataGridEditingUnit.Row, true);
+    }
+
+    private void RefreshKeepSummary()
+    {
+        RenumberKeeps();
+        var retained = Keeps.Sum(segment => Math.Max(0, segment.EndSeconds - segment.StartSeconds));
+        var ratio = _durationSeconds > 0 ? retained / _durationSeconds * 100 : 0;
+        KeepSummaryText.Text = $"{Keeps.Count} 段 · 共 {FormatDuration(retained)} · 原素材的 {ratio:F0}% · 左闭右开区间";
+    }
+
+    private void RenumberKeeps()
+    {
+        for (var i = 0; i < Keeps.Count; i++) Keeps[i].Number = i + 1;
+        KeepGrid.Items.Refresh();
+    }
+
+    private async Task<CliResult> RunCliAsync(
+        IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken,
+        Action<string>? onOutput = null)
+    {
+        if (!TryGetCli(out var cliPath))
+            throw new FileNotFoundException("未找到 smartcut-cli.exe。请在仓库根目录运行 cargo build -p smartcut-cli。", cliPath);
+        var client = new CliClient(cliPath);
+        return await client.RunAsync(
+            arguments,
+            line =>
+            {
+                if (onOutput is not null)
+                    Dispatcher.BeginInvoke(() => onOutput(line), DispatcherPriority.Background);
+            },
+            line => Dispatcher.BeginInvoke(() => BottomStatusText.Text = $"Rust：{line}", DispatcherPriority.Background),
+            cancellationToken);
+    }
+
+    private List<string> WithToolPaths(List<string> arguments)
+    {
+        if (!string.IsNullOrWhiteSpace(FfmpegPathBox.Text))
+        {
+            arguments.Add("--ffmpeg");
+            arguments.Add(FfmpegPathBox.Text.Trim());
+        }
+        if (!string.IsNullOrWhiteSpace(FfprobePathBox.Text))
+        {
+            arguments.Add("--ffprobe");
+            arguments.Add(FfprobePathBox.Text.Trim());
+        }
+        return arguments;
+    }
+
+    private void HandleProgressLine(string line)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(line);
+            var root = document.RootElement;
+            if (!string.Equals(FindString(root, "event", "type"), "progress", StringComparison.OrdinalIgnoreCase)) return;
+            var percent = FindDouble(root, "percent", "progress") ?? 0;
+            var stage = FindString(root, "stage") ?? "导出中";
+            var message = FindString(root, "message");
+            ExportProgress.Value = Math.Clamp(percent, 0, 100);
+            ExportStatusText.Text = string.IsNullOrWhiteSpace(message) ? $"{stage} · {percent:F0}%" : $"{stage} · {percent:F0}% · {message}";
+            SetStatus(ExportStatusText.Text);
+        }
+        catch (JsonException) { }
+    }
+
+    private void ShowCliFailure(string title, CliResult result, JsonDocument? document)
+    {
+        var root = document?.RootElement;
+        var error = root is { } rootElement ? FindObject(rootElement, "error") : null;
+        var message = error is { } errorObject
+            ? FindString(errorObject, "message", "detail", "description")
+            : null;
+        if (root is { } responseRoot)
+            message ??= FindString(responseRoot, "message", "detail", "error");
+        message ??= result.Error.LastOrDefault(line => !string.IsNullOrWhiteSpace(line));
+        message ??= result.Output.LastOrDefault(line => !string.IsNullOrWhiteSpace(line));
+        message ??= $"Rust CLI 返回代码 {result.ExitCode}。";
+        ShowError(title, message);
+    }
+
+    private ExportWarning[] ReadExportWarnings(JsonElement root)
+    {
+        var warningArray = FindArray(root, "warnings");
+        if (warningArray is null) return [];
+
+        var result = new List<ExportWarning>();
+        var orderedSubtitles = Subtitles.OrderBy(subtitle => subtitle.StartSeconds)
+            .ThenBy(subtitle => subtitle.EndSeconds)
+            .ToArray();
+        foreach (var item in warningArray.Value.EnumerateArray())
+        {
+            var code = FindString(item, "code") ?? "";
+            var message = FindString(item, "message") ?? "字幕需要复核。";
+            var countValue = FindDouble(item, "count");
+            var count = countValue is >= 0 and <= int.MaxValue ? (int)countValue.Value : (int?)null;
+            if (code.Equals("subtitle_outside_kept_ranges", StringComparison.OrdinalIgnoreCase))
+            {
+                var omitted = orderedSubtitles
+                    .Select((subtitle, index) => (subtitle, index))
+                    .Where(entry => !Keeps.Any(keep => keep.StartSeconds < entry.subtitle.EndSeconds
+                                                     && entry.subtitle.StartSeconds < keep.EndSeconds))
+                    .Take(count ?? orderedSubtitles.Length)
+                    .ToArray();
+                if (omitted.Length > 0)
+                {
+                    foreach (var (subtitle, index) in omitted)
+                    {
+                        result.Add(new ExportWarning(
+                            code,
+                            index + 1,
+                            subtitle.StartSeconds,
+                            subtitle.EndSeconds,
+                            count,
+                            message));
+                    }
+                    continue;
+                }
+            }
+
+            var cueIndexValue = FindDouble(item, "cueIndex");
+            var cueIndex = cueIndexValue is >= 1 and <= int.MaxValue ? (int)cueIndexValue.Value : (int?)null;
+            result.Add(new ExportWarning(
+                code,
+                cueIndex,
+                FindDouble(item, "startSeconds"),
+                FindDouble(item, "endSeconds"),
+                count,
+                message));
+        }
+        return result.ToArray();
+    }
+
+    private static string FormatExportWarning(ExportWarning warning)
+    {
+        if (warning.CueIndex is { } cueIndex
+            && warning.StartSeconds is { } startSeconds
+            && warning.EndSeconds is { } endSeconds)
+        {
+            return $"字幕第 {cueIndex} 行（源时间 {startSeconds:F2}–{endSeconds:F2} 秒）：{warning.Message}";
+        }
+        if (warning.Count is { } count)
+            return $"字幕（{count} 行）：{warning.Message}";
+        return warning.Message;
+    }
+
+    private void FocusSubtitleWarning(ExportWarning warning)
+    {
+        if (warning.CueIndex is not { } cueIndex || cueIndex < 1 || cueIndex > Subtitles.Count)
+            return;
+        var subtitle = Subtitles[cueIndex - 1];
+        SubtitleGrid.SelectedItem = subtitle;
+        SubtitleGrid.CurrentCell = new DataGridCellInfo(subtitle, SubtitleGrid.Columns[0]);
+        SubtitleGrid.ScrollIntoView(subtitle);
+        SubtitleGrid.Focus();
+        Keyboard.Focus(SubtitleGrid);
+    }
+
+    private static JsonDocument? ParseLastJson(CliResult result)
+    {
+        if (result.LastJsonLine is not { } json) return null;
+        try { return JsonDocument.Parse(json); }
+        catch (JsonException) { return null; }
+    }
+
+    private static bool ReadOk(JsonElement root)
+    {
+        if (TryGetProperty(root, "ok", out var ok) && ok.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            return ok.GetBoolean();
+        return true;
+    }
+
+    private static bool FindToolAvailable(JsonElement root, string name)
+    {
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in root.EnumerateObject())
+            {
+                if (property.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False) return property.Value.GetBoolean();
+                    if (property.Value.ValueKind == JsonValueKind.String) return !string.IsNullOrWhiteSpace(property.Value.GetString());
+                    if (property.Value.ValueKind == JsonValueKind.Object)
+                    {
+                        var available = FindBoolean(property.Value, "available", "found", "present", "ok", "canRun");
+                        if (available.HasValue) return available.Value;
+                        return !string.IsNullOrWhiteSpace(FindString(property.Value, "path", "executable", "resolvedPath"));
+                    }
+                }
+                if (property.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                {
+                    var nested = FindToolAvailable(property.Value, name);
+                    if (nested) return true;
+                }
+            }
+        }
+        else if (root.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var element in root.EnumerateArray())
+                if (FindToolAvailable(element, name)) return true;
+        }
+        return false;
+    }
+
+    private static string ResolveToolLabel(JsonElement root, string name)
+    {
+        var tool = FindPropertyByName(root, name);
+        if (tool is { } value)
+            return value.ValueKind == JsonValueKind.String ? value.GetString() ?? "已检测" : FindString(value, "path", "executable", "resolvedPath", "version") ?? "已检测";
+        return "已检测";
+    }
+
+    private static JsonElement? FindPropertyByName(JsonElement root, string name)
+    {
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in root.EnumerateObject())
+            {
+                if (property.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) return property.Value;
+                var nested = FindPropertyByName(property.Value, name);
+                if (nested is not null) return nested;
+            }
+        }
+        else if (root.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var element in root.EnumerateArray())
+            {
+                var nested = FindPropertyByName(element, name);
+                if (nested is not null) return nested;
+            }
+        }
+        return null;
+    }
+
+    private static bool? FindBoolean(JsonElement root, params string[] names)
+    {
+        foreach (var name in names)
+            if (TryGetProperty(root, name, out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                return value.GetBoolean();
+        return null;
+    }
+
+    private static JsonElement? FindObject(JsonElement root, params string[] names)
+    {
+        foreach (var name in names)
+            if (TryGetProperty(root, name, out var value) && value.ValueKind == JsonValueKind.Object) return value;
+        return null;
+    }
+
+    private static JsonElement? FindArray(JsonElement root, params string[] names)
+    {
+        foreach (var name in names)
+            if (TryGetProperty(root, name, out var value) && value.ValueKind == JsonValueKind.Array) return value;
+        return null;
+    }
+
+    private static string? FindString(JsonElement root, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (!TryGetProperty(root, name, out var value)) continue;
+            if (value.ValueKind == JsonValueKind.String) return value.GetString();
+            if (value.ValueKind is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False) return value.ToString();
+        }
+        return null;
+    }
+
+    private static double? FindDouble(JsonElement root, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            if (!TryGetProperty(root, name, out var value)) continue;
+            if (value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number)) return number;
+            if (value.ValueKind == JsonValueKind.String && double.TryParse(value.GetString(), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out number)) return number;
+        }
+        return null;
+    }
+
+    private static bool TryGetProperty(JsonElement root, string name, out JsonElement value)
+    {
+        if (root.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in root.EnumerateObject())
+            {
+                if (property.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = property.Value;
+                    return true;
+                }
+            }
+        }
+        value = default;
+        return false;
+    }
+
+    private static string BuildMediaInfo(JsonElement media, double duration)
+    {
+        var videoTracks = ReadTrackLabels(media, audio: false);
+        var resolution = videoTracks.FirstOrDefault() ?? "未检测到视频流";
+        var audioCount = FindArray(media, "audio", "audioStreams", "audio_streams", "audios")?.GetArrayLength() ?? 0;
+        return $"时长  {FormatDuration(duration)}\n画面  {resolution}\n音轨  {audioCount} 条";
+    }
+
+    private static List<string> ReadTrackLabels(JsonElement media, bool audio)
+    {
+        var aliases = audio
+            ? new[] { "audio", "audioStreams", "audio_streams", "audios" }
+            : new[] { "video", "videoStreams", "video_streams", "videos" };
+        var array = FindArray(media, aliases);
+        if (array is null && TryGetProperty(media, "streams", out var streams) && streams.ValueKind == JsonValueKind.Array)
+            array = streams;
+        var labels = new List<string>();
+        if (array is null) return labels;
+
+        var index = 0;
+        foreach (var track in array.Value.EnumerateArray())
+        {
+            var type = FindString(track, "codec_type", "type");
+            if (type is not null && !type.Equals(audio ? "audio" : "video", StringComparison.OrdinalIgnoreCase)) continue;
+            var codec = FindString(track, "codecName", "codec_name", "codec") ?? "未知编码";
+            var trackIndex = FindString(track, "index", "trackIndex") ?? index.ToString();
+            if (audio)
+            {
+                var channels = FindString(track, "channels", "channelCount") ?? "?";
+                var sampleRate = FindString(track, "sampleRate", "sample_rate");
+                var channelDescription = channels == "1" ? "单声道" : channels == "2" ? "立体声" : $"{channels} 声道";
+                labels.Add($"A{index + 1}  ·  {codec}  ·  {channelDescription}" + (sampleRate is null ? "" : $"  ·  {sampleRate} Hz"));
+            }
+            else
+            {
+                var width = FindString(track, "width") ?? "?";
+                var height = FindString(track, "height") ?? "?";
+                labels.Add($"{width} × {height}  ·  {codec}");
+            }
+            index++;
+        }
+        return labels;
+    }
+
+    private static OpenFileDialog NewExecutableDialog(string title) => new()
+    {
+        Title = title,
+        Filter = "Windows 可执行文件|*.exe|所有文件|*.*",
+        CheckFileExists = true,
+        Multiselect = false,
+        FileName = title.Contains("ffprobe", StringComparison.OrdinalIgnoreCase) ? "ffprobe.exe" : "ffmpeg.exe",
+    };
+
+    private async Task PersistToolSettingsAsync()
+    {
+        try
+        {
+            var result = await RunCliAsync(
+                ["set-tools", "--ffmpeg", FfmpegPathBox.Text.Trim(), "--ffprobe", FfprobePathBox.Text.Trim(), "--json"],
+                CancellationToken.None);
+            using var document = ParseLastJson(result);
+            if (result.ExitCode != 0 || document is null || !ReadOk(document.RootElement))
+            {
+                ShowCliFailure("无法保存媒体工具路径", result, document);
+                return;
+            }
+            SetStatus("媒体工具路径已保存到 SQLite 用户状态库");
+            await RefreshDiagnosticsAsync(restoreConfiguredPaths: true);
+        }
+        catch (Exception ex)
+        {
+            ShowError("无法保存媒体工具路径", ex.Message);
+        }
+    }
+
+    private static string? FindConfiguredToolPath(JsonElement root, string toolName)
+    {
+        var capabilities = FindPropertyByName(root, "capabilities");
+        if (capabilities is null) return null;
+        var tool = FindPropertyByName(capabilities.Value, toolName);
+        return tool is null ? null : FindString(tool.Value, "configuredPath", "configured_path");
+    }
+
+    private void SetStatus(string message)
+    {
+        if (_isClosing) return;
+        BottomStatusText.Text = message;
+    }
+
+    private void ShowError(string title, string message)
+    {
+        if (_isClosing) return;
+        MessageBox.Show(this, message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
+
+    private bool TryGetCli(out string cliPath)
+    {
+        var configured = Environment.GetEnvironmentVariable("SMARTCUT_CLI");
+        if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))
+        {
+            cliPath = configured;
+            return true;
+        }
+
+        var adjacent = Path.Combine(AppContext.BaseDirectory, "smartcut-cli.exe");
+        if (File.Exists(adjacent))
+        {
+            cliPath = adjacent;
+            return true;
+        }
+
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null)
+        {
+            foreach (var configuration in new[] { "debug", "release" })
+            {
+                var candidate = Path.Combine(directory.FullName, "target", configuration, "smartcut-cli.exe");
+                if (File.Exists(candidate))
+                {
+                    cliPath = candidate;
+                    return true;
+                }
+            }
+            directory = directory.Parent;
+        }
+        cliPath = Path.Combine(AppContext.BaseDirectory, "smartcut-cli.exe");
+        return false;
+    }
+
+    private static string FormatDuration(double seconds)
+    {
+        if (!double.IsFinite(seconds) || seconds < 0) return "--:--";
+        var duration = TimeSpan.FromSeconds(seconds);
+        return duration.TotalHours >= 1 ? duration.ToString(@"h\:mm\:ss") : duration.ToString(@"m\:ss");
+    }
+
+    private static string FormatClock(double seconds)
+    {
+        if (!double.IsFinite(seconds) || seconds < 0) seconds = 0;
+        var duration = TimeSpan.FromSeconds(seconds);
+        return duration.TotalHours >= 1 ? duration.ToString(@"h\:mm\:ss") : duration.ToString(@"m\:ss");
+    }
+
+    private static JsonElement? GetArrayOrNull(JsonElement root, params string[] names) => FindArray(root, names);
+
+    private void HandleKeepGrid_Refresh(object? sender, EventArgs e) => RefreshKeepSummary();
+
+    private sealed record PlanDto(
+        int SchemaVersion,
+        string? JobId,
+        string SourcePath,
+        double DurationSeconds,
+        string OutputPath,
+        string SrtPath,
+        IReadOnlyList<KeepDto> Keep,
+        IReadOnlyList<SubtitleDto> Subtitles);
+    private sealed record KeepDto(double StartSeconds, double EndSeconds);
+    private sealed record SubtitleDto(double StartSeconds, double EndSeconds, string Text);
+    private sealed record ExportWarning(
+        string Code,
+        int? CueIndex,
+        double? StartSeconds,
+        double? EndSeconds,
+        int? Count,
+        string Message);
+}

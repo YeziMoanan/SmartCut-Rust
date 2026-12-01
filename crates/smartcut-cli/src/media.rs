@@ -1,0 +1,797 @@
+use crate::{PlanFile, store};
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use smartcut_core::EditPlan;
+use smartcut_store::ArtifactMetadata;
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn executable_name(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_owned()
+    }
+}
+
+fn configured_tool(
+    options: &BTreeMap<String, String>,
+    key: &str,
+    setting: &str,
+) -> Option<PathBuf> {
+    let supplied = options
+        .get(key)
+        .cloned()
+        .or_else(|| store().ok()?.get_setting(setting).ok().flatten())?;
+    let path = PathBuf::from(supplied);
+    if path.is_dir() {
+        Some(path.join(executable_name(key)))
+    } else {
+        Some(path)
+    }
+}
+
+fn find_tool(path: Option<PathBuf>, stem: &str) -> Option<PathBuf> {
+    if let Some(path) = path {
+        return path.is_file().then_some(path);
+    }
+    let executable = executable_name(stem);
+    env::split_paths(&env::var_os("PATH")?)
+        .map(|directory| directory.join(&executable))
+        .find(|path| path.is_file())
+}
+
+fn require_tool(options: &BTreeMap<String, String>, key: &str, setting: &str) -> Result<PathBuf> {
+    find_tool(configured_tool(options, key, setting), key)
+        .with_context(|| format!("找不到 {key}。请在设置中选择 FFmpeg 工具目录，或访问 https://ffmpeg.org/download.html 下载"))
+}
+
+fn version(path: &Path) -> Option<String> {
+    let output = Command::new(path).arg("-version").output().ok()?;
+    let line = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_owned();
+    (!line.is_empty()).then_some(line)
+}
+
+pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
+    let ffmpeg_configured = configured_tool(options, "ffmpeg", "ffmpeg_path");
+    let ffprobe_configured = configured_tool(options, "ffprobe", "ffprobe_path");
+    let ffmpeg = find_tool(ffmpeg_configured.clone(), "ffmpeg");
+    let ffprobe = find_tool(ffprobe_configured.clone(), "ffprobe");
+    let ffmpeg_version = ffmpeg.as_deref().and_then(version);
+    let ffprobe_version = ffprobe.as_deref().and_then(version);
+    println!(
+        "{}",
+        serde_json::json!({
+            "ok": true,
+            "appVersion": env!("CARGO_PKG_VERSION"),
+            "capabilities": {
+                "ffmpeg": { "available": ffmpeg.is_some(), "path": ffmpeg, "configuredPath": ffmpeg_configured, "version": ffmpeg_version },
+                "ffprobe": { "available": ffprobe.is_some(), "path": ffprobe, "configuredPath": ffprobe_configured, "version": ffprobe_version },
+                "manualEditing": true,
+                "ai": false
+            }
+        })
+    );
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ProbeResponse {
+    #[serde(default)]
+    streams: Vec<ProbeStream>,
+    #[serde(default)]
+    format: ProbeFormat,
+}
+
+#[derive(Default, Deserialize)]
+struct ProbeFormat {
+    duration: Option<String>,
+    format_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ProbeStream {
+    index: u32,
+    codec_type: Option<String>,
+    codec_name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    channels: Option<u32>,
+    sample_rate: Option<String>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
+    nb_frames: Option<String>,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
+}
+
+pub(crate) fn probe_file(path: &Path, ffprobe: &Path) -> Result<(serde_json::Value, f64)> {
+    if !path.is_file() {
+        bail!("素材不存在或不是文件: {}", path.display());
+    }
+    let output = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .with_context(|| format!("无法启动 ffprobe: {}", ffprobe.display()))?;
+    if !output.status.success() {
+        bail!(
+            "ffprobe 无法读取素材: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let parsed: ProbeResponse =
+        serde_json::from_slice(&output.stdout).context("ffprobe 返回了无效 JSON")?;
+    let duration = parsed
+        .format
+        .duration
+        .as_deref()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .context("素材缺少有效时长")?;
+    let mut video = Vec::new();
+    let mut audio = Vec::new();
+    for stream in parsed.streams {
+        match stream.codec_type.as_deref() {
+            Some("video") => video.push(serde_json::json!({
+                "index": stream.index, "codec": stream.codec_name, "width": stream.width,
+                "height": stream.height, "title": stream.tags.get("title"),
+                "avgFrameRate": stream.avg_frame_rate.as_deref().and_then(parse_rate),
+                "rFrameRate": stream.r_frame_rate.as_deref().and_then(parse_rate),
+                "frameCount": stream.nb_frames.as_deref().and_then(|value| value.parse::<u64>().ok())
+            })),
+            Some("audio") => audio.push(serde_json::json!({
+                "index": stream.index, "codec": stream.codec_name, "channels": stream.channels,
+                "sampleRate": stream.sample_rate.and_then(|value| value.parse::<u32>().ok()),
+                "title": stream.tags.get("title")
+            })),
+            _ => {}
+        }
+    }
+    if video.is_empty() {
+        bail!("素材中没有可剪辑的视频轨道");
+    }
+    Ok((
+        serde_json::json!({
+            "path": path,
+            "durationSeconds": duration,
+            "format": parsed.format.format_name,
+            "video": video,
+            "audio": audio
+        }),
+        duration,
+    ))
+}
+
+pub(crate) fn probe_command(options: &BTreeMap<String, String>) -> Result<()> {
+    let input = PathBuf::from(crate::option(options, "input")?);
+    let ffprobe = require_tool(options, "ffprobe", "ffprobe_path")?;
+    let (media, _) = probe_file(&input, &ffprobe)?;
+    println!("{}", serde_json::json!({ "ok": true, "media": media }));
+    Ok(())
+}
+
+pub(crate) fn export(
+    options: &BTreeMap<String, String>,
+    parse: fn(&Path) -> Result<(PlanFile, EditPlan)>,
+    open_store: fn() -> Result<smartcut_store::Store>,
+) -> Result<()> {
+    let plan_path = PathBuf::from(crate::option(options, "plan")?);
+    let (request, mut plan) = parse(&plan_path)?;
+    if plan.job_id.is_empty() {
+        plan.job_id = format!(
+            "job-{}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis(),
+            std::process::id()
+        );
+    }
+    let source = PathBuf::from(&plan.source_path);
+    let output_path = request
+        .output_path
+        .clone()
+        .context("剪辑计划缺少 outputPath")?;
+    let srt_path = request.srt_path.clone().context("剪辑计划缺少 srtPath")?;
+    validate_destinations(&source, &output_path, &srt_path, &plan)?;
+    let mut database = open_store()?;
+    database.save_draft(&plan).context("无法保存导出任务")?;
+    database
+        .set_job_status(&plan.job_id, "running")
+        .context("无法标记任务为运行中")?;
+    let cancel_receiver = cancellation_receiver();
+    let result = export_inner(
+        options,
+        plan.clone(),
+        source,
+        output_path,
+        srt_path,
+        &mut database,
+        &cancel_receiver,
+    );
+    if let Err(error) = &result {
+        let status = if error.downcast_ref::<ExportCancelled>().is_some() {
+            "cancelled"
+        } else {
+            "failed"
+        };
+        if let Err(status_error) = database.set_job_status(&plan.job_id, status) {
+            return Err(anyhow::anyhow!(
+                "{error:#}; 同时无法更新任务状态：{status_error}"
+            ));
+        }
+    }
+    result
+}
+
+fn export_inner(
+    options: &BTreeMap<String, String>,
+    plan: EditPlan,
+    source: PathBuf,
+    output_path: PathBuf,
+    srt_path: PathBuf,
+    database: &mut smartcut_store::Store,
+    cancel: &Receiver<()>,
+) -> Result<()> {
+    let ffmpeg = require_tool(options, "ffmpeg", "ffmpeg_path")?;
+    let ffprobe = require_tool(options, "ffprobe", "ffprobe_path")?;
+    check_cancelled(cancel)?;
+    let (source_media, source_duration) = probe_file(&source, &ffprobe)?;
+    let source_tolerance = frame_tolerance(&source_media, 1);
+    let planned_source_duration = plan.time_base.ticks_to_seconds(plan.source_duration_ticks);
+    if (source_duration - planned_source_duration).abs() > source_tolerance {
+        bail!(
+            "素材时长与剪辑计划不一致：计划 {planned_source_duration:.3} 秒，实际 {source_duration:.3} 秒（容差 {source_tolerance:.3} 秒）"
+        );
+    }
+    if let Some(last_range) = plan.keep.last() {
+        let kept_end = plan.time_base.ticks_to_seconds(last_range.end);
+        if kept_end > source_duration + source_tolerance {
+            bail!("保留区间结束位置 {kept_end:.3} 秒超出素材时长 {source_duration:.3} 秒");
+        }
+    }
+    let audio_count = source_media["audio"].as_array().map_or(0, Vec::len);
+    let requested_duration = plan.time_base.ticks_to_seconds(plan.total_output_ticks());
+    let temp_video = temp_path(&output_path)?;
+    let temp_srt = temp_path(&srt_path)?;
+    let _temporary_files = TemporaryFiles::new(vec![temp_video.clone(), temp_srt.clone()]);
+    ensure_parent(&output_path)?;
+    ensure_parent(&srt_path)?;
+    let subtitle_data = plan.srt();
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_srt)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, subtitle_data.as_bytes()))
+        .with_context(|| format!("无法写入字幕临时文件 {}", temp_srt.display()))?;
+    println!(
+        "{}",
+        serde_json::json!({"event":"progress","stage":"prepare","percent":0,"message":"正在准备导出"})
+    );
+    let filter = build_filter(&plan, audio_count)?;
+    let mut command = Command::new(&ffmpeg);
+    command
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(&source)
+        .args(["-filter_complex_threads", "1", "-filter_complex"])
+        .arg(filter)
+        .args(["-map", "[vout]"]);
+    for index in 0..audio_count {
+        command.args(["-map", &format!("[aout{index}]")]);
+    }
+    command
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            "-n",
+        ])
+        .arg(&temp_video)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("无法启动 FFmpeg: {}", ffmpeg.display()))?;
+    let stdout = child.stdout.take().context("无法读取 FFmpeg 进度流")?;
+    let stderr = child.stderr.take().context("无法读取 FFmpeg 诊断流")?;
+    let stderr_thread = std::thread::spawn(move || read_stderr_tail(stderr));
+    let progress_result = read_progress(stdout, requested_duration, cancel);
+    if progress_result
+        .as_ref()
+        .is_err_and(|error| error.downcast_ref::<ExportCancelled>().is_some())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_thread.join();
+        return progress_result;
+    }
+    let status = child.wait().context("等待 FFmpeg 完成失败")?;
+    let stderr_tail = stderr_thread
+        .join()
+        .unwrap_or_else(|_| "无法读取 FFmpeg 诊断信息".to_owned());
+    if !status.success() {
+        bail!(
+            "FFmpeg 导出失败（退出码 {:?}）：{}",
+            status.code(),
+            stderr_tail
+        );
+    }
+    progress_result?;
+    if !temp_video.is_file() || fs::metadata(&temp_video)?.len() == 0 {
+        bail!("FFmpeg 没有生成有效视频文件");
+    }
+    println!(
+        "{}",
+        serde_json::json!({"event":"progress","stage":"verify","percent":92,"message":"正在复核音视频流"})
+    );
+    check_cancelled(cancel)?;
+    let (output_media, output_duration) =
+        probe_file(&temp_video, &ffprobe).context("导出视频复核失败")?;
+    let output_audio = output_media["audio"].as_array().map_or(0, Vec::len);
+    if output_audio != audio_count {
+        bail!("导出音轨复核失败：输入 {audio_count} 条，输出 {output_audio} 条");
+    }
+    validate_audio_layout(&source_media, &output_media)?;
+    let cfr_expectation = expected_cfr_frames(&plan, &source_media);
+    let expected_duration = cfr_expectation
+        .map(|(_, duration)| duration)
+        .unwrap_or(requested_duration);
+    let tolerance_frames = if cfr_expectation.is_some() {
+        2
+    } else {
+        u32::try_from(plan.keep.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
+    };
+    let output_tolerance = frame_tolerance(&output_media, tolerance_frames).max(0.05);
+    if let Some((expected_frames, _)) = cfr_expectation
+        && let Some(actual_frames) = output_media["video"]
+            .as_array()
+            .and_then(|tracks| tracks.first())
+            .and_then(|track| track.get("frameCount"))
+            .and_then(serde_json::Value::as_u64)
+        && actual_frames != expected_frames
+    {
+        bail!("导出帧数复核失败：预期 {expected_frames} 帧，实际 {actual_frames} 帧");
+    }
+    if (output_duration - expected_duration).abs() > output_tolerance {
+        bail!(
+            "导出时长复核失败：计划 {expected_duration:.3} 秒，实际 {output_duration:.3} 秒（容差 {output_tolerance:.3} 秒）"
+        );
+    }
+    let crossing_cues = plan.subtitles_crossing_cuts();
+    let included_cues = plan
+        .subtitles
+        .iter()
+        .filter(|cue| {
+            plan.keep
+                .iter()
+                .any(|range| range.start <= cue.start && cue.end <= range.end)
+        })
+        .count();
+    let omitted_cues = plan.subtitles.len().saturating_sub(included_cues);
+    let mut warnings = Vec::new();
+    for index in &crossing_cues {
+        let cue = &plan.subtitles[*index];
+        warnings.push(serde_json::json!({"code":"subtitle_crosses_cut","cueIndex":index + 1,"startSeconds":plan.time_base.ticks_to_seconds(cue.start),"endSeconds":plan.time_base.ticks_to_seconds(cue.end),"message":"字幕跨越删除点，已从 SRT 省略，请人工拆分或调整时间。"}));
+    }
+    if omitted_cues > crossing_cues.len() {
+        warnings.push(serde_json::json!({"code":"subtitle_outside_kept_ranges","count":omitted_cues - crossing_cues.len(),"message":"部分字幕完全位于删除区间，已从 SRT 省略。"}));
+    }
+    check_cancelled(cancel)?;
+    println!(
+        "{}",
+        serde_json::json!({"event":"progress","stage":"verify","percent":93,"message":"正在计算产物校验值"})
+    );
+    let video_path = output_path.to_string_lossy().into_owned();
+    let subtitle_path = srt_path.to_string_lossy().into_owned();
+    let video_size = fs::metadata(&temp_video)?.len();
+    let subtitle_size = fs::metadata(&temp_srt)?.len();
+    let video_hash = sha256_file(&temp_video, cancel, 93, 97)?;
+    let subtitle_hash = sha256_file(&temp_srt, cancel, 97, 99)?;
+    check_cancelled(cancel)?;
+    println!(
+        "{}",
+        serde_json::json!({"event":"progress","stage":"publish","percent":99,"message":"正在发布 MP4 与 SRT"})
+    );
+    fs::rename(&temp_video, &output_path)
+        .with_context(|| format!("无法发布视频 {}", output_path.display()))?;
+    if let Err(error) = fs::rename(&temp_srt, &srt_path) {
+        remove_published(&output_path)?;
+        return Err(error).with_context(|| format!("无法发布字幕 {}", srt_path.display()));
+    }
+    let status = if warnings.is_empty() {
+        "completed"
+    } else {
+        "completed_with_warnings"
+    };
+    let metadata = [
+        ArtifactMetadata {
+            kind: "video".into(),
+            path: video_path,
+            size_bytes: video_size,
+            sha256: Some(video_hash),
+            verified: true,
+        },
+        ArtifactMetadata {
+            kind: "subtitle".into(),
+            path: subtitle_path,
+            size_bytes: subtitle_size,
+            sha256: Some(subtitle_hash),
+            verified: true,
+        },
+    ];
+    if let Err(error) = database.complete_export(&plan, metadata, status) {
+        let video_rollback = remove_published(&output_path);
+        let subtitle_rollback = remove_published(&srt_path);
+        video_rollback?;
+        subtitle_rollback?;
+        return Err(error).context("产物登记失败，已回滚发布文件");
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "ok":true,"jobId":plan.job_id,"outputPath":output_path,"srtPath":srt_path,
+            "durationSeconds":output_duration,"videoStreams":output_media["video"],
+            "audioStreams":output_media["audio"],"validated":true,"status":status,"warnings":warnings
+        })
+    );
+    Ok(())
+}
+
+fn validate_audio_layout(source: &serde_json::Value, output: &serde_json::Value) -> Result<()> {
+    let source_tracks = source["audio"].as_array().context("无法读取源音轨清单")?;
+    let output_tracks = output["audio"].as_array().context("无法读取输出音轨清单")?;
+    for (index, (source_track, output_track)) in source_tracks.iter().zip(output_tracks).enumerate()
+    {
+        for property in ["channels", "sampleRate"] {
+            if let (Some(expected), Some(actual)) =
+                (source_track.get(property), output_track.get(property))
+                && expected != actual
+            {
+                bail!(
+                    "第 {} 条音轨的 {property} 与源轨不一致：源 {expected}，输出 {actual}",
+                    index + 1
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_rate(value: &str) -> Option<f64> {
+    let (numerator, denominator) = value.split_once('/')?;
+    let numerator = numerator.parse::<f64>().ok()?;
+    let denominator = denominator.parse::<f64>().ok()?;
+    let rate = numerator / denominator;
+    (rate.is_finite() && rate > 0.0).then_some(rate)
+}
+
+fn frame_tolerance(media: &serde_json::Value, frames: u32) -> f64 {
+    let rate = media["video"]
+        .as_array()
+        .and_then(|tracks| tracks.first())
+        .and_then(|track| track.get("avgFrameRate"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|rate| *rate > 0.0)
+        .unwrap_or(25.0);
+    f64::from(frames) / rate
+}
+
+fn expected_cfr_frames(plan: &EditPlan, media: &serde_json::Value) -> Option<(u64, f64)> {
+    let video = media["video"].as_array()?.first()?;
+    let average_rate = video.get("avgFrameRate")?.as_f64()?;
+    let nominal_rate = video.get("rFrameRate")?.as_f64()?;
+    if average_rate <= 0.0 || (average_rate - nominal_rate).abs() > 0.001 {
+        return None;
+    }
+    let frame_count = plan.keep.iter().fold(0_u64, |total, range| {
+        let start = plan.time_base.ticks_to_seconds(range.start) * average_rate;
+        let end = plan.time_base.ticks_to_seconds(range.end) * average_rate;
+        let first = (start - 1e-7).ceil().max(0.0);
+        let last = (end - 1e-7).ceil().max(first);
+        total.saturating_add((last - first) as u64)
+    });
+    Some((frame_count, frame_count as f64 / average_rate))
+}
+
+#[derive(Debug)]
+struct ExportCancelled;
+
+impl std::fmt::Display for ExportCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("任务已取消")
+    }
+}
+
+impl std::error::Error for ExportCancelled {}
+
+fn cancellation_receiver() -> Receiver<()> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(line) if line.trim().eq_ignore_ascii_case("cancel") => {
+                    let _ = sender.send(());
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    receiver
+}
+
+fn check_cancelled(cancel: &Receiver<()>) -> Result<()> {
+    if matches!(cancel.try_recv(), Ok(())) {
+        Err(ExportCancelled.into())
+    } else {
+        Ok(())
+    }
+}
+
+struct TemporaryFiles(Vec<PathBuf>);
+
+impl TemporaryFiles {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self(paths)
+    }
+}
+
+impl Drop for TemporaryFiles {
+    fn drop(&mut self) {
+        let paths = self.0.iter().map(PathBuf::as_path).collect::<Vec<_>>();
+        cleanup(&paths);
+    }
+}
+
+fn remove_published(path: &Path) -> Result<()> {
+    if path.exists() {
+        fs::remove_file(path).with_context(|| format!("无法回滚已发布文件 {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn ensure_parent(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|value| !value.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建输出目录 {}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn validate_destinations(source: &Path, output: &Path, srt: &Path, plan: &EditPlan) -> Result<()> {
+    if plan.keep.is_empty() {
+        bail!("剪辑计划至少需要一个保留区间");
+    }
+    let source_abs =
+        fs::canonicalize(source).with_context(|| format!("无法定位素材 {}", source.display()))?;
+    for destination in [output, srt] {
+        if destination.exists() {
+            bail!(
+                "输出文件已存在，为避免覆盖请另选路径: {}",
+                destination.display()
+            );
+        }
+        if let Some(parent) = destination.parent().filter(|p| p.exists()) {
+            let target =
+                fs::canonicalize(parent)?.join(destination.file_name().unwrap_or_default());
+            if target == source_abs {
+                bail!("输出路径指向源素材，已阻止覆盖原文件");
+            }
+        }
+    }
+    if output == srt {
+        bail!("视频和字幕输出路径不能相同");
+    }
+    Ok(())
+}
+
+fn temp_path(destination: &Path) -> Result<PathBuf> {
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let stem = destination
+        .file_stem()
+        .context("输出文件名无效")?
+        .to_string_lossy();
+    let ext = destination
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let ext = if ext.is_empty() { "mp4" } else { ext.as_ref() };
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    Ok(parent.join(format!(
+        ".{stem}.smartcut-{}-{nonce}-{sequence}.part.{ext}",
+        std::process::id()
+    )))
+}
+
+fn build_filter(plan: &EditPlan, audio_count: usize) -> Result<String> {
+    let count = plan.keep.len();
+    if count == 0 {
+        bail!("剪辑计划至少需要一个保留区间");
+    }
+    let seconds = |ticks: i64| format!("{:.6}", plan.time_base.ticks_to_seconds(ticks));
+    let mut graph = Vec::new();
+    if count == 1 {
+        let range = &plan.keep[0];
+        graph.push(format!(
+            "[0:v:0]trim=start={}:end={},setpts=PTS-STARTPTS[vout]",
+            seconds(range.start),
+            seconds(range.end)
+        ));
+        for track in 0..audio_count {
+            graph.push(format!(
+                "[0:a:{track}]atrim=start={}:end={},asetpts=PTS-STARTPTS[aout{track}]",
+                seconds(range.start),
+                seconds(range.end)
+            ));
+        }
+        return Ok(graph.join(";"));
+    }
+    graph.push(format!(
+        "[0:v:0]split={count}{}",
+        (0..count).map(|i| format!("[vsrc{i}]")).collect::<String>()
+    ));
+    for track in 0..audio_count {
+        graph.push(format!(
+            "[0:a:{track}]asplit={count}{}",
+            (0..count)
+                .map(|i| format!("[asrc{track}_{i}]"))
+                .collect::<String>()
+        ));
+    }
+    let mut concat_inputs = String::new();
+    for (index, range) in plan.keep.iter().enumerate() {
+        let (start, end) = (seconds(range.start), seconds(range.end));
+        graph.push(format!(
+            "[vsrc{index}]trim=start={start}:end={end},setpts=PTS-STARTPTS[v{index}]"
+        ));
+        concat_inputs.push_str(&format!("[v{index}]"));
+        for track in 0..audio_count {
+            graph.push(format!("[asrc{track}_{index}]atrim=start={start}:end={end},asetpts=PTS-STARTPTS[a{track}_{index}]"));
+            concat_inputs.push_str(&format!("[a{track}_{index}]"));
+        }
+    }
+    graph.push(format!(
+        "{concat_inputs}concat=n={count}:v=1:a={audio_count}[vout]{}",
+        (0..audio_count)
+            .map(|i| format!("[aout{i}]"))
+            .collect::<String>()
+    ));
+    Ok(graph.join(";"))
+}
+
+fn read_progress(stdout: impl Read, duration: f64, cancel: &Receiver<()>) -> Result<()> {
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut reported = 0;
+    let mut completed = false;
+    loop {
+        check_cancelled(cancel)?;
+        if reader
+            .read_line(&mut line)
+            .context("读取 FFmpeg 进度失败")?
+            == 0
+        {
+            break;
+        }
+        if let Some(value) = line.trim().strip_prefix("out_time_us=") {
+            if let Ok(microseconds) = value.parse::<f64>() {
+                let percent = (microseconds / 1_000_000.0 / duration * 90.0)
+                    .clamp(0.0, 90.0)
+                    .round() as u8;
+                if percent > reported {
+                    reported = percent;
+                    println!(
+                        "{}",
+                        serde_json::json!({"event":"progress","stage":"render","percent":percent,"message":"正在导出视频"})
+                    );
+                }
+            }
+        }
+        if line.trim() == "progress=end" {
+            completed = true;
+            break;
+        }
+        line.clear();
+    }
+    if !completed {
+        bail!("FFmpeg 进度流在完成事件前结束");
+    }
+    Ok(())
+}
+
+fn read_stderr_tail(stderr: impl Read) -> String {
+    let mut reader = BufReader::new(stderr);
+    let mut tail = std::collections::VecDeque::new();
+    let mut line = String::new();
+    loop {
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                tail.push_back(line.trim_end().to_owned());
+                if tail.len() > 40 {
+                    tail.pop_front();
+                }
+                line.clear();
+            }
+        }
+    }
+    tail.into_iter().collect::<Vec<_>>().join("\n")
+}
+
+fn cleanup(paths: &[&Path]) {
+    for path in paths {
+        if path.exists() {
+            if let Err(error) = fs::remove_file(path) {
+                eprintln!("无法清理临时文件 {}: {error}", path.display());
+            }
+        }
+    }
+}
+
+fn sha256_file(path: &Path, cancel: &Receiver<()>, start: u8, end: u8) -> Result<String> {
+    let mut file =
+        fs::File::open(path).with_context(|| format!("无法校验文件 {}", path.display()))?;
+    let total_size = file.metadata()?.len().max(1);
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut read_size = 0_u64;
+    let mut reported = start;
+    loop {
+        check_cancelled(cancel)?;
+        let count = file
+            .read(&mut buffer)
+            .context("读取导出文件以计算 SHA-256 失败")?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+        read_size += count as u64;
+        let percent = start + ((end - start) as u64 * read_size / total_size) as u8;
+        if percent > reported {
+            reported = percent.min(end);
+            println!(
+                "{}",
+                serde_json::json!({"event":"progress","stage":"verify","percent":reported,"message":"正在计算产物校验值"})
+            );
+        }
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
