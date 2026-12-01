@@ -60,6 +60,7 @@ def build(args):
         add(name, publish / name)
     for name in ("README.md", "LICENSE", "ai-worker/requirements.txt", "ai-worker/llm-requirements.txt"):
         add(name, source / name)
+    add("SmartCut.ps1", source / "installer" / "SmartCut.ps1")
     for name in ("manifest.json", "panel.js", "host.js", "index.html"):
         add("premiere/panel/" + name, source / "premiere" / "panel" / name)
     for path in sorted((source / "docs").glob("*.md")):
