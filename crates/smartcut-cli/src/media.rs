@@ -636,7 +636,7 @@ pub(crate) fn audio_preview_command(options: &BTreeMap<String, String>) -> Resul
         .arg(&output_path);
 
     let cancel = cancellation_receiver();
-    let (status, stderr_tail) = run_thumbnail_process(&mut command, &cancel, &ffmpeg)?;
+    let (status, stderr_tail) = run_quiet_media_process(&mut command, &cancel, &ffmpeg)?;
     if !status.success() {
         bail!(
             "FFmpeg 生成音轨试听失败（退出码 {:?}）：{}",
@@ -663,7 +663,7 @@ pub(crate) fn audio_preview_command(options: &BTreeMap<String, String>) -> Resul
     Ok(())
 }
 
-fn run_thumbnail_process(
+pub(crate) fn run_quiet_media_process(
     command: &mut Command,
     cancel: &Receiver<()>,
     ffmpeg: &Path,
@@ -708,7 +708,10 @@ fn run_thumbnail_process(
                 wait_result.context("取消后等待 FFmpeg 退出失败")?;
                 return Err(ExportCancelled.into());
             }
-            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
         }
     }
 }
@@ -773,7 +776,7 @@ fn create_thumbnail(
         .args(["-q:v", "4", "-f", "image2"])
         .arg(&temporary);
     let cancel = cancellation_receiver();
-    let (status, stderr_tail) = run_thumbnail_process(&mut command, &cancel, &ffmpeg)?;
+    let (status, stderr_tail) = run_quiet_media_process(&mut command, &cancel, &ffmpeg)?;
     if !status.success() {
         bail!(
             "FFmpeg 生成缩略图失败（退出码 {:?}）：{}",
@@ -1429,7 +1432,7 @@ impl std::fmt::Display for ExportCancelled {
 
 impl std::error::Error for ExportCancelled {}
 
-fn cancellation_receiver() -> Receiver<()> {
+pub(crate) fn cancellation_receiver() -> Receiver<()> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -1719,7 +1722,12 @@ fn cleanup(paths: &[&Path]) {
     }
 }
 
-fn sha256_file(path: &Path, cancel: &Receiver<()>, start: u8, end: u8) -> Result<String> {
+pub(crate) fn sha256_file(
+    path: &Path,
+    cancel: &Receiver<()>,
+    start: u8,
+    end: u8,
+) -> Result<String> {
     let mut file =
         fs::File::open(path).with_context(|| format!("无法校验文件 {}", path.display()))?;
     let total_size = file.metadata()?.len().max(1);
@@ -2165,7 +2173,7 @@ mod tests {
         let started = std::time::Instant::now();
         let error = {
             let _temporary_files = TemporaryFiles::new(vec![temporary.clone()]);
-            run_thumbnail_process(&mut command, &cancel, Path::new("test helper")).unwrap_err()
+            run_quiet_media_process(&mut command, &cancel, Path::new("test helper")).unwrap_err()
         };
         let elapsed = started.elapsed();
         sender_thread.join().unwrap();

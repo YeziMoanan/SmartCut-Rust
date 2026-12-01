@@ -2,6 +2,7 @@
 
 import argparse
 from array import array
+import hashlib
 import json
 import math
 import os
@@ -98,6 +99,42 @@ def verify_cancel(args, root, plan_path):
     return row
 
 
+def verify_delivery(args, root):
+    source = root / "two-cuts.mp4"
+    original_hash = hashlib.sha256(source.read_bytes()).digest()
+    music = root / "配乐.wav"
+    run(args.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=f=660:r=48000:d=1", music)
+    folder = root / "交付包"
+    env = {**os.environ, "SMARTCUT_DATABASE": str(root / "state.db")}
+    command = [args.cli, "delivery", "--id", "two-cuts", "--directory", folder, "--stems", "true",
+               "--bgm", music, "--bgm-db", "-6", "--normalize", "true", "--burn", "true",
+               "--ffmpeg", args.ffmpeg, "--ffprobe", args.ffprobe]
+    result = json.loads(run(*command, env=env).splitlines()[-1])
+    for track, frequency in enumerate((440, 880)):
+        verify_audio(args.ffmpeg, folder / f"A{track + 1}.wav", 0, frequency, [0.1, 3.8])
+    video = folder / "delivery.mp4"
+    if len(frame_times(args.ffprobe, video)) != 120 or len(result["delivery"]["files"]) != 3:
+        raise AssertionError("invalid delivery layout")
+    data = array("h")
+    data.frombytes(run(args.ffmpeg, "-v", "error", "-ss", "3", "-i", video, "-map", "0:a:0",
+                       "-t", "0.1", "-ar", "48000", "-ac", "1", "-f", "s16le", "-"))
+    if sys.byteorder != "little":
+        data.byteswap()
+    for frequency in (440, 660, 880):
+        projection = sum(v * math.cos(2 * math.pi * frequency * i / 48000) for i, v in enumerate(data)) ** 2
+        projection += sum(v * math.sin(2 * math.pi * frequency * i / 48000) for i, v in enumerate(data)) ** 2
+        if 2 * projection / (len(data) * sum(v*v for v in data)) < 0.05:
+            raise AssertionError(f"mixed audio missing {frequency} Hz at 3 seconds")
+    if hashlib.sha256(source.read_bytes()).digest() != original_hash:
+        raise AssertionError("delivery modified original")
+    repeat = subprocess.run(command, capture_output=True, env=env, timeout=15)
+    if repeat.returncode == 0:
+        raise AssertionError("delivery accepted an existing directory")
+    row = dict(case="delivery", stems=2, mixedAudioTracks=1, frames=120)
+    print(json.dumps(row), flush=True)
+    return row
+
+
 def verify_case(args, root, source, name, keep, expect_frames, expected_duration=None):
     output = root / f"{name}.mp4"
     srt = root / f"{name}.srt"
@@ -111,7 +148,7 @@ def verify_case(args, root, source, name, keep, expect_frames, expected_duration
     cue_start = keep[-1][0]
     cue_end = min(keep[-1][1], cue_start + 0.1)
     plan.write_text(json.dumps({
-        "schemaVersion": 3, "sourcePath": str(source), "durationSeconds": duration,
+        "schemaVersion": 3, "jobId": name, "sourcePath": str(source), "durationSeconds": duration,
         "outputPath": str(output), "srtPath": str(srt), "outputAudioStreamIndices": [1, 2],
         "analysisAudioStreamIndex": 2,
         "keep": [{"startSeconds": a, "endSeconds": b} for a, b in keep],
@@ -160,6 +197,7 @@ def main():
         fixture(args.ffmpeg, short, 12, "30")
         keep = [(1, 3), (8, 10)]
         results.append(verify_case(args, root, short, "two-cuts", keep, 120))
+        results.append(verify_delivery(args, root))
         long = root / "双轨 40s.mov"
         fixture(args.ffmpeg, long, 40, "30")
         for count in (10, 50, 100, 200):
