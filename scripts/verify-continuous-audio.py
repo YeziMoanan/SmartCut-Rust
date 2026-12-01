@@ -72,7 +72,9 @@ def main():
         dest = root/"delivery"
         info=cli("delivery","--id","continuous","--directory",dest,"--stems","true","--normalize","true")["delivery"]
         assert info["planRevision"] == 1 and info["continuousAudio"] == dict(streamIndex=2,sourceStartMs=1000)
-        check_a2(audio(dest/"A1.wav",0))
+        stem = audio(dest/"A1.wav",0)
+        assert len(stem) == 192000
+        check_a2(stem)
         mix=fractions(window(audio(dest/"delivery.mp4",0),2.1))
         assert mix[440] > 0.15 and mix[880] > 0.15 and mix[1600] < 0.01, mix
         plan.update(jobId="tail",outputPath=str(root/"tail.mp4"),srtPath=str(root/"tail.srt"),outputAudioStreamIndices=[2])

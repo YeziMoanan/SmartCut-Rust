@@ -204,6 +204,8 @@ pub(crate) fn command(options: &BTreeMap<String, String>) -> Result<()> {
             ff(c.args([
                 "-map",
                 &format!("0:a:{index}"),
+                "-af",
+                &format!("apad,atrim=duration={duration:.9}"),
                 "-c:a",
                 "pcm_s24le",
                 "-rf64",
