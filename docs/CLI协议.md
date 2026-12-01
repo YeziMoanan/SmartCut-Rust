@@ -13,7 +13,7 @@ WPF 创建当前 Windows 用户可访问的命名管道，启动 Rust CLI 并发
 | `set-asr-config --model-dir PATH --python PATH --json` 或 `set-asr-config --default --json` | 将本地模型目录和解释器保存到 SQLite，或清空这两项设置 |
 | `get-asr-config --json` | 返回 `asrConfig.modelDirectory`、`asrConfig.pythonPath`，未配置的值为 `null` |
 | `inspect-asr-model --model-dir PATH --json` | 仅检查显式目录的离线 ASR 文件名和大小，返回逐文件状态、已找到的必需文件字节数和固定 large-v3 下载参考；不加载模型或下载文件。[字段与示例](模型检查.md#命令行) |
-| `inspect-asr-model --prepare PROFILE --directory DIR --json` | 选择 `large-v3` 或 `qwen-0.5b`，在指定父目录下载或续传固定版本，逐文件校验 SHA-256。 |
+| `inspect-asr-model --prepare PROFILE --directory DIR --json` | 从 `large-v3`、`qwen-0.5b`、`qwen-4b`、`qwen-8b`、`qwen-14b` 中选择档位，在指定父目录下载或续传固定版本，逐文件校验 SHA-256。`--rank-catalog true` 列出实际文件、字节数与修订。 |
 | `transcribe --input FILE --stream-index N [--job-id ID] [--model-dir PATH] [--python PATH] [--language CODE] [--cache-only] [--ffmpeg PATH] [--ffprobe PATH] --json` | 转写一个全局音频流。可关联已存在的任务，返回词级转写 JSON 路径或复用缓存 |
 | set-cache --directory PATH --json；set-cache --default --json | 保存自定义缩略图目录，或恢复默认目录。自定义目录必须已存在 |
 | clear-thumbnails --json | 只清理当前缓存目录顶层文件名符合 64 位十六进制缓存键的 JPG 文件，并返回删除数与释放字节数 |

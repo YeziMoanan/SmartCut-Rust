@@ -201,7 +201,7 @@ fn print_help() {
          smartcut-cli probe --input FILE [--ffprobe PATH] [--json]\n\
          smartcut-cli thumbnail --input FILE --time-ms N [--width PX] [--height PX] [--ffmpeg PATH] [--json]\n\
          smartcut-cli audio-preview --input FILE --stream-index N --start-ms N [--duration-ms N] [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
-         smartcut-cli analyze-audio --input FILE --stream-index N [--threshold-db -45] [--minimum-ms 500] [--json]\n\
+         smartcut-cli analyze-audio --input FILE --stream-index N [--aux-stream-index M --aux-role game|music|action] [--threshold-db -45] [--minimum-ms 500] [--json]\n\
          smartcut-cli set-asr-config --model-dir PATH --python PATH [--json]\n\
          smartcut-cli get-asr-config [--json]\n\
          smartcut-cli inspect-asr-model --model-dir PATH [--json]\n\

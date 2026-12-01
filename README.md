@@ -4,7 +4,7 @@ SmartCut 是 Windows x64 桌面剪辑助手。导入视频，试听并选择人�
 
 ## 开始使用
 
-从 [GitHub Releases](https://github.com/YeziMoanan/SmartCut-Rust/releases) 下载 Windows x64 预览 ZIP，解压到同一目录，安装 .NET 10 Desktop Runtime，打开 `SmartCut.Desktop.exe`，在“媒体工具”选择独立安装的 FFmpeg 和 ffprobe。开发者可以从固定版本工具链直接运行。参见[使用指南](docs/使用指南.md)和[预览包说明](docs/Windows预览包.md)。
+从 [GitHub Releases](https://github.com/YeziMoanan/SmartCut-Rust/releases) 下载 Windows x64 预览 ZIP，解压到同一目录，安装 .NET 10 Desktop Runtime，打开 `SmartCut.Desktop.exe`。需要切换版本时可使用随包提供的 `SmartCut.ps1` 安装和回退。在“媒体工具”选择独立安装的 FFmpeg 和 ffprobe。开发者可以从固定版本工具链直接运行。参见[使用指南](docs/使用指南.md)和[预览包说明](docs/Windows预览包.md)。
 
 ```powershell
 cargo build --locked -p smartcut-cli -p smartcut-premiere
@@ -15,8 +15,8 @@ dotnet run --project desktop/SmartCut.Desktop/SmartCut.Desktop.csproj
 
 | 工作 | 操作与结果 |
 | --- | --- |
-| 口播与录播 | 查看素材封面、音轨和低音量区间。可在模型卡下载或续传 large-v3 与小型 GGUF，校验后选用。对人声轨运行本地 Whisper，按 15%–100% 目标生成候选，复听句段并锁定要保留的位置。[模型准备](docs/模型检查.md) |
-| 语义与游戏 | 使用时间顺序、单个本地 GGUF 或经确认的远端模型为整句排序。游戏模式保护画面显著变化附近的区间，字幕词表提供逐条复核。[语义排序](docs/语义排序.md) · [游戏与词表](docs/游戏与词表.md) |
+| 口播与录播 | 查看素材封面、音轨和低音量区间。可在模型卡下载或续传 large-v3 和 0.5B、4B、8B、14B 四档 GGUF，校验后选用。对人声轨运行本地 Whisper，按 15%–100% 目标生成候选，复听句段并锁定要保留的位置。[模型准备](docs/模型检查.md) |
+| 语义与游戏 | 使用时间顺序、单个本地 GGUF 或经确认的远端模型为整句排序。游戏模式可保护画面明显变化或人声停顿时辅助轨仍有活动的区间。已应用候选的删留理由和审片意见随修订保存。[语义排序](docs/语义排序.md) · [游戏与词表](docs/游戏与词表.md) |
 | 批量与恢复 | 将已编辑计划或多个整段视频加入持久队列，调整顺序、取消、重试。从最近任务比较、恢复历史修订，配置证据预算并备份数据库。[缓存与恢复](docs/缓存与恢复.md) |
 | 成片与字幕 | 导出硬切 MP4 与 SRT，独立导出简繁字幕和 ASS。可让背景声连续播放，逐轨导出 WAV，烧录字幕，添加曲库配乐或做镜头叠化。跨剪点的字幕按保留的完整词重新计时。[媒体验收](docs/媒体验收.md) |
 | 迁移与剪辑偏好 | 导入旧版 v2 索引与适用设置。可用两份独立素材的人工标注训练、评估本地口播排序，采用后可随时停用。[偏好训练](docs/剪辑偏好.md) · [旧数据迁移](docs/旧版索引与设置.md) |
