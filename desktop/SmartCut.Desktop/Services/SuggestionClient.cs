@@ -10,14 +10,18 @@ internal sealed record CandidateSpan(long StartMs, long EndMs)
     [JsonIgnore] public double EndSeconds => EndMs / 1000d;
 }
 
-internal sealed record SuggestionRequest(long DurationMs, int TargetPercent, CandidateSpan[] Speech, CandidateSpan[] Quiet, CandidateSpan[] Locked);
-internal sealed record SuggestionReply(CandidateSpan[] Keep, long EffectiveMs, long TargetMs, long ActualMs, long ProtectedMs, long SourceMs, int TargetPercent, string Reason);
+internal sealed record RankSentence(int Id, string Text);
+internal sealed record RankRequest(string Provider, string ModelDir, string Model, string Endpoint, bool Consent, RankSentence[] Segments);
+internal sealed record RankReason(int Id, string Reason);
+internal sealed record RankResult(string Model, int[] RankedIds, RankReason[] Reasons);
+internal sealed record SuggestionRequest(long DurationMs, int TargetPercent, CandidateSpan[] Speech, CandidateSpan[] Quiet, CandidateSpan[] Locked, RankRequest? Ranking);
+internal sealed record SuggestionReply(CandidateSpan[] Keep, long EffectiveMs, long TargetMs, long ActualMs, long ProtectedMs, long SourceMs, int TargetPercent, string Reason, RankResult? Ranking);
 
 internal static class SuggestionClient
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    internal static async Task<SuggestionReply> PreviewAsync(string cli, SuggestionRequest request, CancellationToken token)
+    internal static async Task<SuggestionReply> PreviewAsync(string cli, SuggestionRequest request, string python, string apiKey, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         var path = Path.Combine(Path.GetTempPath(), $"smartcut-candidate-{Guid.NewGuid():N}.json");
@@ -26,7 +30,7 @@ internal static class SuggestionClient
             await using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                              64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
                 await JsonSerializer.SerializeAsync(file, request, Json, token).ConfigureAwait(false);
-            var reply = await new CliClient(cli).RunAsync(["suggest-plan", "--request", path, "--json"], null, null, token).ConfigureAwait(false);
+            var reply = await new CliClient(cli).RunAsync(["suggest-plan", "--request", path, "--python", python, "--json"], null, null, token, apiKey).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             var line = reply.LastJsonLine;
             if (line is null || line.Length > 32 * 1024 * 1024) throw new InvalidDataException("候选结果为空或超过大小限制。");
@@ -50,7 +54,12 @@ internal static class SuggestionClient
                 previous = span.EndMs;
             }
             if (actual != result.ActualMs) throw new InvalidDataException("候选时长与保留区间不一致。");
-            return result;
+            if (request.Ranking is null) return result;
+            var ranked = root.GetProperty("ranking").Deserialize<RankResult>(Json);
+            if (ranked is null || ranked.Reasons.Length != request.Speech.Length || ranked.Reasons.Any(r =>
+                    r.Id < 0 || r.Id >= request.Speech.Length || string.IsNullOrWhiteSpace(r.Reason)))
+                throw new InvalidDataException("模型复核依据与转写不符。");
+            return result with { Ranking = ranked };
         }
         finally { File.Delete(path); }
     }

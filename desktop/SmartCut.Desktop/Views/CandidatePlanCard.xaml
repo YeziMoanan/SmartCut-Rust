@@ -4,7 +4,29 @@
     <Border Style="{DynamicResource Card}" Padding="14" Margin="0,0,0,12">
         <StackPanel>
             <TextBlock Text="口播保留建议" FontSize="14" FontWeight="Bold" />
-            <TextBlock Text="先生成候选、复核源时间，再替换左侧保留区间。首句与未判明区间优先保留，其他语句按顺序取整句，不按语义挑选。" TextWrapping="Wrap" FontSize="10" Foreground="#78808D" Margin="0,4,0,7" />
+            <TextBlock Text="首句、未知区间及手工保护内容优先保留。双击候选可复核源时间。" TextWrapping="Wrap" FontSize="11" Foreground="#606875" Margin="0,4,0,7" />
+            <ComboBox x:Name="RankingMode" SelectedIndex="0" AutomationProperties.Name="语句优先级" Margin="0,0,0,6">
+                <ComboBoxItem Content="按源时间" Tag="rule"/>
+                <ComboBoxItem Content="本地 Qwen2.5 · GGUF" Tag="local"/>
+                <ComboBoxItem Content="OpenAI 兼容接口" Tag="openai"/>
+                <ComboBoxItem Content="Claude Messages" Tag="claude"/>
+                <ComboBoxItem Content="Gemini generateContent" Tag="gemini"/>
+            </ComboBox>
+            <StackPanel x:Name="RankingSettings" Visibility="Collapsed" Margin="0,0,0,6">
+                <StackPanel x:Name="LocalRankSettings">
+                    <TextBlock Text="GGUF 模型目录"/>
+                    <DockPanel><Button DockPanel.Dock="Right" x:Name="BrowseRankModel" Content="选择…" Style="{StaticResource ActionButton}" Padding="6,3"/>
+                        <TextBox x:Name="RankModelDir" Style="{StaticResource Field}" AutomationProperties.Name="GGUF 模型目录"/>
+                    </DockPanel>
+                </StackPanel>
+                <StackPanel x:Name="CloudRankSettings">
+                    <TextBlock Text="请求地址"/><TextBox x:Name="RankEndpoint" Style="{StaticResource Field}" AutomationProperties.Name="请求地址"/>
+                    <TextBlock Text="模型 ID"/><TextBox x:Name="RankModelId" Style="{StaticResource Field}" AutomationProperties.Name="模型 ID"/>
+                    <TextBlock Text="API Key（仅本次请求）"/><PasswordBox x:Name="RankKey" Padding="7" AutomationProperties.Name="一次性 API Key"/>
+                </StackPanel>
+                <TextBlock Text="排序用 Python 解释器"/>
+                <TextBox x:Name="RankPython" Text="python" Style="{StaticResource Field}" AutomationProperties.Name="排序用 Python 解释器"/>
+            </StackPanel>
             <DockPanel>
                 <TextBlock DockPanel.Dock="Right" x:Name="CandidatePercentLabel" Text="75%" VerticalAlignment="Center" />
                 <TextBlock DockPanel.Dock="Left" Text="有效时长目标" VerticalAlignment="Center" Margin="0,0,8,0" />
@@ -14,10 +36,16 @@
             <CheckBox x:Name="ProtectSelectedKeeps" Content="保护保留区间表的选中行" Margin="0,5,0,0"/>
             <WrapPanel Margin="0,8,0,3">
                 <Button x:Name="PreviewCandidateButton" Content="生成预览" Style="{StaticResource ActionButton}" Padding="8,5" />
+                <Button x:Name="CancelCandidateButton" Visibility="Collapsed" Content="取消" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" />
                 <Button x:Name="ApplyCandidateButton" Content="应用到保留区间" Style="{StaticResource PrimaryButton}" Padding="8,5" Margin="5,0,0,0" IsEnabled="False"/>
                 <Button x:Name="UndoCandidateButton" Content="撤销应用" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" IsEnabled="False"/>
             </WrapPanel>
             <TextBlock x:Name="CandidateStatus" Text="转写分析轨后可生成候选。未应用前，现有剪辑计划保持不变。" TextWrapping="Wrap" FontSize="10" Foreground="#586784" Margin="0,4,0,4"/>
+            <Expander x:Name="RankReview" Header="查看语句及模型依据" Visibility="Collapsed">
+                <ListBox x:Name="RankReasons" MaxHeight="140" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="2,3"/></DataTemplate></ListBox.ItemTemplate>
+                </ListBox>
+            </Expander>
             <DataGrid x:Name="CandidateGrid" MaxHeight="160" Visibility="Collapsed" IsReadOnly="True" AutoGenerateColumns="False" SelectionMode="Single" SelectionUnit="FullRow" AutomationProperties.Name="候选保留区间，双击或按 Enter 定位到源视频" ToolTip="双击或按 Enter 复核起点；定位不会应用候选">
                 <DataGrid.Columns>
                     <DataGridTextColumn Header="建议开始（秒）" Binding="{Binding StartSeconds, StringFormat=F3}" Width="*"/>

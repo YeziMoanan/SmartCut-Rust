@@ -22,7 +22,8 @@ public sealed class CliClient
         IReadOnlyList<string> arguments,
         Action<string>? onOutput,
         Action<string>? onError,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? rankingApiKey = null)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -37,6 +38,8 @@ public sealed class CliClient
         };
         foreach (var argument in arguments)
             startInfo.ArgumentList.Add(argument);
+        if (rankingApiKey is not null)
+            startInfo.Environment["SMARTCUT_RANK_API_KEY"] = rankingApiKey;
 
         using var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
         var output = new List<string>();

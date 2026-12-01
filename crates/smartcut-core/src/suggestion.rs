@@ -74,6 +74,14 @@ fn total(spans: &[Span]) -> u64 {
 }
 
 pub fn suggest(request: Request) -> Result<Suggestion, &'static str> {
+    suggest_ranked(request, None)
+}
+
+/// The worker can rank sentence IDs. Only this function decides time boundaries.
+pub fn suggest_ranked(
+    request: Request,
+    order: Option<&[usize]>,
+) -> Result<Suggestion, &'static str> {
     let Request {
         duration_ms: duration,
         target_percent,
@@ -98,16 +106,41 @@ pub fn suggest(request: Request) -> Result<Suggestion, &'static str> {
     {
         return Err("证据区间数量或时间越界，请重新分析");
     }
-    // Adjacent utterances can be chosen independently. Overlapping ones cannot be split.
-    let speech = normalized(speech, false);
+    let mut priority: Vec<_> = (0..speech.len()).collect();
+    if let Some(ids) = order {
+        if ids.len() != speech.len() {
+            return Err("句段排序缺少句段");
+        }
+        priority.fill(usize::MAX);
+        for (rank, &id) in ids.iter().enumerate() {
+            if id >= priority.len() || priority[id] != usize::MAX {
+                return Err("句段排序有重复或越界的 ID");
+            }
+            priority[id] = rank;
+        }
+    }
+    let mut indexed: Vec<_> = speech.into_iter().zip(priority).collect();
+    indexed.sort_unstable_by_key(|(s, _)| (s.start_ms, s.end_ms));
+    // Overlapping sentences are inseparable. Give the combined span its best member's priority.
+    let mut groups: Vec<(Span, usize)> = Vec::new();
+    for (span, priority) in indexed {
+        if let Some((prev, best)) = groups.last_mut()
+            && span.start_ms < prev.end_ms
+        {
+            prev.end_ms = prev.end_ms.max(span.end_ms);
+            *best = (*best).min(priority);
+        } else {
+            groups.push((span, priority));
+        }
+    }
     let quiet = normalized(quiet, true);
     let locked = normalized(locked, true);
-    let known = normalized(speech.iter().chain(&quiet).copied().collect(), true);
+    let known = normalized(groups.iter().map(|(s, _)| *s).chain(quiet).collect(), true);
     let mut protected = gaps(&known, duration); // unclassified frames survive regardless of ratio
     protected.extend_from_slice(&locked);
     let mut candidates = Vec::new();
     let mut lock_index = 0;
-    for (index, s) in speech.iter().enumerate() {
+    for (index, (s, rank)) in groups.iter().enumerate() {
         while lock_index < locked.len() && locked[lock_index].end_ms <= s.start_ms {
             lock_index += 1;
         }
@@ -118,15 +151,22 @@ pub fn suggest(request: Request) -> Result<Suggestion, &'static str> {
         {
             protected.push(*s);
         } else {
-            candidates.push(*s);
+            candidates.push((*s, *rank));
         }
     }
     let mut keep = normalized(protected, true);
     let protected_ms = total(&keep);
-    let effective_ms = protected_ms + total(&candidates);
+    if order.is_some() {
+        candidates.sort_unstable_by_key(|(_, rank)| *rank);
+    }
+    let effective_ms = protected_ms
+        + candidates
+            .iter()
+            .map(|(s, _)| s.end_ms - s.start_ms)
+            .sum::<u64>();
     let target_ms = ((u128::from(effective_ms) * u128::from(target_percent) + 50) / 100) as u64;
     let mut actual_ms = protected_ms;
-    for s in candidates {
+    for (s, _) in candidates {
         let next = actual_ms + s.end_ms - s.start_ms;
         // Keep a chronological prefix nearest to the requested budget. Do not cut inside a sentence.
         if actual_ms >= target_ms || next.abs_diff(target_ms) > actual_ms.abs_diff(target_ms) {
@@ -137,6 +177,8 @@ pub fn suggest(request: Request) -> Result<Suggestion, &'static str> {
     }
     let reason = if protected_ms > target_ms {
         "首句、未判明内容或人工锁定区间超过目标，已优先保留。"
+    } else if order.is_some() {
+        "按模型优先级选取整句，再按源时间排列；首句、未知区间和人工锁定优先。"
     } else if actual_ms != target_ms {
         "按源时间保留整句；为避免截句，实际时长与目标略有差异。"
     } else {
@@ -217,5 +259,15 @@ mod tests {
         let mut r = sample(60);
         r.locked = vec![s(99, 20000)];
         assert!(suggest(r).is_err());
+    }
+
+    #[test]
+    fn ranked_overlap_is_atomic_and_unknown_and_first_survive() {
+        // IDs 3 and 4 overlap. ID 4 ranks first and promotes the entire group.
+        let ranked = suggest_ranked(sample(55), Some(&[4, 1, 0, 2, 3])).unwrap();
+        assert_eq!(ranked.keep, vec![s(0, 2000), s(8000, 11000)]);
+        for bad in [&[0, 1, 2, 3, 3][..], &[0, 1], &[0, 1, 2, 3, 5]] {
+            assert!(suggest_ranked(sample(55), Some(bad)).is_err());
+        }
     }
 }

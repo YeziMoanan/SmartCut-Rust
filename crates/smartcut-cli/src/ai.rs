@@ -50,11 +50,16 @@ struct TranscriptWord {
     probability: Option<f64>,
 }
 
-struct TemporaryFiles(Vec<PathBuf>);
+pub(crate) struct TemporaryFiles(Vec<PathBuf>);
 
 impl TemporaryFiles {
-    fn new(paths: Vec<PathBuf>) -> Self {
+    pub(crate) fn new(paths: Vec<PathBuf>) -> Self {
         Self(paths)
+    }
+    pub(crate) fn reserve(&mut self, stem: &str, extension: &str) -> Result<PathBuf> {
+        let path = unique_path(&std::env::temp_dir(), stem, extension)?;
+        self.0.push(path.clone());
+        Ok(path)
     }
 }
 
@@ -79,7 +84,7 @@ impl std::fmt::Display for TaskCancelled {
 
 impl std::error::Error for TaskCancelled {}
 
-fn cancellation_receiver() -> Receiver<()> {
+pub(crate) fn cancellation_receiver() -> Receiver<()> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         for line in std::io::BufRead::lines(std::io::stdin().lock()) {
@@ -351,7 +356,7 @@ fn read_cached_result(
         .map(|result| (canonical, result)))
 }
 
-fn run_cancellable(
+pub(crate) fn run_cancellable(
     command: &mut Command,
     cancel: &Receiver<()>,
     description: &str,

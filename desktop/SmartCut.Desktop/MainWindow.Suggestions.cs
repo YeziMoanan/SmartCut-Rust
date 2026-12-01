@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Text;
 using System.Windows.Controls;
 using System.Windows.Input;
 using SmartCut.Desktop.Models;
@@ -15,6 +16,13 @@ public partial class MainWindow
     private bool _suggestionInitialized;
     private bool _replacingKeeps;
     private bool _savingCandidate;
+    private TaskCompletionSource? _candidateFinished;
+
+    private async Task StopCandidateAsync()
+    {
+        _calculatingCandidate?.Cancel();
+        if (_candidateFinished is { } finished) await finished.Task;
+    }
 
     private sealed record CandidateInputs(string? Source, AudioTrackDraft? Track,
         TranscriptSegmentDraft[]? Speech, SoundInterval[]? Sound);
@@ -26,6 +34,21 @@ public partial class MainWindow
     private void InitializeSuggestions()
     {
         _suggestionInitialized = true;
+        CandidateCard.RankingMode.SelectionChanged += (_, _) => ConfigureRanking();
+        CandidateCard.RankEndpoint.TextChanged += (_, _) => { CandidateCard.RankKey.Clear(); CandidateOptionsChanged(); };
+        CandidateCard.RankModelDir.TextChanged += (_, _) => CandidateOptionsChanged();
+        CandidateCard.RankModelId.TextChanged += (_, _) => CandidateOptionsChanged();
+        CandidateCard.RankPython.TextChanged += (_, _) => CandidateOptionsChanged();
+        CandidateCard.BrowseRankModel.Click += (_, _) =>
+        {
+            var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择包含单个 Qwen2.5-Instruct GGUF 文件的目录" };
+            if (dialog.ShowDialog(this) == true) CandidateCard.RankModelDir.Text = dialog.FolderName;
+        };
+        CandidateCard.CancelCandidateButton.Click += (_, _) =>
+        {
+            _calculatingCandidate?.Cancel();
+            CandidateCard.CandidateStatus.Text = "正在停止排序…";
+        };
         CandidateCard.CandidatePercent.ValueChanged += (_, _) => CandidateOptionsChanged();
         CandidateCard.AllowQuietCuts.Checked += (_, _) => CandidateOptionsChanged();
         CandidateCard.AllowQuietCuts.Unchecked += (_, _) => CandidateOptionsChanged();
@@ -52,6 +75,47 @@ public partial class MainWindow
         UpdateCandidateControls();
     }
 
+    private string RankProvider => (CandidateCard.RankingMode.SelectedItem as ComboBoxItem)?.Tag as string ?? "rule";
+
+    private void ConfigureRanking()
+    {
+        var provider = RankProvider;
+        CandidateCard.RankingSettings.Visibility = provider == "rule" ? Visibility.Collapsed : Visibility.Visible;
+        CandidateCard.LocalRankSettings.Visibility = provider == "local" ? Visibility.Visible : Visibility.Collapsed;
+        CandidateCard.CloudRankSettings.Visibility = provider is "local" or "rule" ? Visibility.Collapsed : Visibility.Visible;
+        CandidateCard.RankKey.Clear();
+        CandidateCard.RankModelId.Clear();
+        CandidateCard.RankEndpoint.Text = provider switch
+        {
+            "openai" => "https://api.openai.com/v1/chat/completions",
+            "claude" => "https://api.anthropic.com/v1/messages",
+            "gemini" => "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            _ => ""
+        };
+        CandidateOptionsChanged();
+    }
+
+    private bool ConfirmRanking(string endpoint, string model, RankSentence[] sentences)
+    {
+        var content = new DockPanel { Margin = new Thickness(18) };
+        var header = new TextBlock { Text = $"发送至 {endpoint}\n模型 {model}\n以下 {sentences.Length} 条原文和 ID 将用于语义排序。",
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) };
+        DockPanel.SetDock(header, Dock.Top);
+        content.Children.Add(header);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 12, 0, 0) };
+        DockPanel.SetDock(actions, Dock.Bottom);
+        content.Children.Add(actions);
+        var dialog = new Window { Title = "确认发送转写文字", Width = 550, Height = 440, Owner = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, Content = content };
+        var cancel = new Button { Content = "取消", IsCancel = true, Style = (Style)FindResource("ActionButton") };
+        var send = new Button { Content = "发送并生成候选", Style = (Style)FindResource("PrimaryButton"), Margin = new Thickness(8,0,0,0) };
+        send.Click += (_, _) => dialog.DialogResult = true;
+        actions.Children.Add(cancel); actions.Children.Add(send);
+        content.Children.Add(new TextBox { Text = string.Join("\n", sentences.Select(s => $"{s.Id}　{s.Text}")),
+            IsReadOnly = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        return dialog.ShowDialog() == true;
+    }
+
     private void SeekCandidate(CandidateSpan span)
     {
         UpdateCandidateControls();
@@ -67,6 +131,8 @@ public partial class MainWindow
             CandidateCard.CandidateStatus.Text = reason;
         _calculatingCandidate?.Cancel();
         _candidate = null;
+        CandidateCard.RankReasons.ItemsSource = null;
+        CandidateCard.RankReview.Visibility = Visibility.Collapsed;
         CandidateCard.CandidateGrid.ItemsSource = null;
         CandidateCard.CandidateGrid.Visibility = Visibility.Collapsed;
     }
@@ -106,6 +172,8 @@ public partial class MainWindow
         var editorIdle = _editorEnabled && !_isClosing && !_closePending && !_restoringPlan && !_isImporting
                       && _transcriptionCancellation is null && _soundCancellation is null && _activeExportTask is not { IsCompleted: false };
         var idle = editorIdle && !_savingCandidate && _calculatingCandidate is null;
+        CandidateCard.RankingMode.IsEnabled = CandidateCard.RankingSettings.IsEnabled = idle;
+        CandidateCard.CancelCandidateButton.Visibility = _calculatingCandidate is null ? Visibility.Collapsed : Visibility.Visible;
         CandidateCard.CandidatePercentLabel.Text = $"{CandidateCard.CandidatePercent.Value:F0}%";
         CandidateCard.CandidatePercent.IsEnabled = CandidateCard.ProtectSelectedKeeps.IsEnabled = idle;
         CandidateCard.AllowQuietCuts.IsEnabled = idle && (context.Sound is { Length: > 0 } || CandidateCard.AllowQuietCuts.IsChecked == true);
@@ -131,9 +199,33 @@ public partial class MainWindow
             ? KeepGrid.SelectedItems.OfType<KeepSegment>().Select(k => new KeepDto(k.StartSeconds, k.EndSeconds)).ToArray() : [];
         var percent = (int)Math.Round(CandidateCard.CandidatePercent.Value);
         var duration = _durationSeconds;
+        var provider = RankProvider;
+        var remote = provider is "openai" or "gemini" or "claude";
+        RankRequest? ranking = null;
+        var python = CandidateCard.RankPython.Text.Trim();
+        var key = "";
+        if (provider != "rule")
+        {
+            var model = CandidateCard.RankModelId.Text.Trim();
+            var directory = CandidateCard.RankModelDir.Text.Trim();
+            var endpoint = CandidateCard.RankEndpoint.Text.Trim();
+            if (speech.Length > 5000 || speech.Any(s => s.Text.EnumerateRunes().Count() > 300))
+            { CandidateCard.CandidateStatus.Text = "模型排序支持最多 5000 句，每句最多 300 字。可选择按源时间生成候选。"; return; }
+            if (string.IsNullOrEmpty(python) || (remote ? string.IsNullOrEmpty(model) : !System.IO.Directory.Exists(directory)))
+            { CandidateCard.CandidateStatus.Text = "请先填写排序用 Python 解释器和模型。"; return; }
+            if (remote && (!Uri.TryCreate(endpoint.Replace("{model}", Uri.EscapeDataString(model)), UriKind.Absolute, out var uri)
+                || (uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback))
+                || uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0))
+            { CandidateCard.CandidateStatus.Text = "请填写完整 HTTPS 接口地址，自建回环服务也可使用 HTTP。"; return; }
+            var sentences = speech.Select((row, id) => new RankSentence(id, row.Text)).ToArray();
+            if (remote && !ConfirmRanking(endpoint.Replace("{model}", Uri.EscapeDataString(model)), model, sentences)) return;
+            if (remote) { key = CandidateCard.RankKey.Password; CandidateCard.RankKey.Clear(); }
+            ranking = new RankRequest(provider, remote ? "" : directory, model, endpoint, remote, sentences);
+        }
         DropCandidate("正在生成候选…", false);
         using var session = new CancellationTokenSource();
         _calculatingCandidate = session;
+        _candidateFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         UpdateCandidateControls();
         CandidateCard.CandidateStatus.Text = "正在根据当前证据生成预览…";
         try
@@ -144,18 +236,29 @@ public partial class MainWindow
                 var req = new SuggestionRequest(CandidateMs(duration), percent,
                     speech.Select(r => new CandidateSpan(CandidateMs(r.StartSeconds), CandidateMs(r.EndSeconds))).ToArray(),
                     quiet?.Where(r => r.IsQuiet).Select(r => new CandidateSpan(r.StartMs, r.EndMs)).ToArray() ?? [],
-                    locked.Select(r => new CandidateSpan(CandidateMs(r.StartSeconds), CandidateMs(r.EndSeconds))).ToArray());
-                return SuggestionClient.PreviewAsync(cli, req, session.Token);
+                    locked.Select(r => new CandidateSpan(CandidateMs(r.StartSeconds), CandidateMs(r.EndSeconds))).ToArray(), ranking);
+                return SuggestionClient.PreviewAsync(cli, req, python, key, session.Token);
             }, session.Token);
             if (session.IsCancellationRequested || _isClosing || _closePending || inputs != CurrentCandidateInputs()) return;
             _candidate = result;
             CandidateCard.CandidateGrid.ItemsSource = result.Keep;
             CandidateCard.CandidateGrid.Visibility = Visibility.Visible;
+            if (result.Ranking is { } ranked)
+            {
+                CandidateCard.RankReview.Header = $"{ranked.Model} · 查看 {ranked.Reasons.Length} 条依据";
+                CandidateCard.RankReview.Visibility = Visibility.Visible;
+                CandidateCard.RankReasons.ItemsSource = ranked.Reasons.Select(r =>
+                    $"{FormatClock(speech[r.Id].StartSeconds)}　{speech[r.Id].Text}\n{r.Reason}").ToArray();
+            }
             CandidateCard.CandidateStatus.Text = $"候选 {result.Keep.Length} 段，共 {FormatDuration(result.ActualMs / 1000d)}。" +
                 $"有效时长 {FormatDuration(result.EffectiveMs / 1000d)}，目标 {FormatDuration(result.TargetMs / 1000d)}，" +
                 $"保护 {FormatDuration(result.ProtectedMs / 1000d)}。{result.Reason}";
         }
-        catch (OperationCanceledException) when (session.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (session.IsCancellationRequested)
+        {
+            if (!_isClosing && !_closePending && inputs == CurrentCandidateInputs())
+                CandidateCard.CandidateStatus.Text = "已取消，当前草稿可继续编辑。";
+        }
         catch (Exception ex)
         {
             if (!session.IsCancellationRequested && !_isClosing) CandidateCard.CandidateStatus.Text = $"无法生成候选：{LimitText(ex.Message, 230)}";
@@ -163,6 +266,8 @@ public partial class MainWindow
         finally
         {
             _calculatingCandidate = null;
+            _candidateFinished?.TrySetResult();
+            _candidateFinished = null;
             UpdateCandidateControls();
         }
     }
