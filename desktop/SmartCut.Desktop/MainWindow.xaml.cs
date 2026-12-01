@@ -17,6 +17,11 @@ namespace SmartCut.Desktop;
 
 public partial class MainWindow : Window
 {
+    private static readonly HashSet<string> SupportedVideoExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".ts", ".mts",
+    };
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = true,
@@ -39,6 +44,7 @@ public partial class MainWindow : Window
     private bool _closePending;
     private bool _allowClose;
     private bool _suppressAudioSelectionEvents;
+    private bool _isImporting;
 
     public MainWindow()
     {
@@ -55,6 +61,13 @@ public partial class MainWindow : Window
 
     private async void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        if (_isImporting)
+        {
+            e.Cancel = true;
+            SetStatus("正在读取素材，请等待导入完成后再关闭窗口。");
+            return;
+        }
+
         if (_allowClose)
         {
             _isClosing = true;
@@ -132,6 +145,90 @@ public partial class MainWindow : Window
         try { PreviewElement.Stop(); } catch (InvalidOperationException) { }
     }
 
+    private void MediaDropTarget_DragOver(object sender, DragEventArgs e)
+    {
+        var paths = ReadDroppedPaths(e.Data);
+        if (paths is null || paths.Length == 0)
+        {
+            DropHintOverlay.Visibility = Visibility.Collapsed;
+            e.Effects = DragDropEffects.None;
+        }
+        else
+        {
+            DropHintOverlay.Visibility = Visibility.Visible;
+            if (paths.Length == 1 && IsSupportedVideoPath(paths[0]))
+            {
+                DropHintTitle.Text = "松开以载入视频";
+                DropHintDetail.Text = "一次拖入一个视频文件";
+                e.Effects = DragDropEffects.Copy;
+            }
+            else
+            {
+                DropHintTitle.Text = paths.Length == 1 ? "此文件暂不支持" : "一次只能导入一个文件";
+                var rejection = paths.Length == 1
+                    ? "只接受单个视频文件，不支持文件夹或此格式"
+                    : "请逐个拖入视频文件";
+                DropHintDetail.Text = rejection;
+                if (BottomStatusText.Text != rejection)
+                    SetStatus(rejection);
+                e.Effects = DragDropEffects.None;
+            }
+        }
+
+        e.Handled = true;
+    }
+
+    private void MediaDropTarget_DragLeave(object sender, DragEventArgs e)
+    {
+        DropHintOverlay.Visibility = Visibility.Collapsed;
+        e.Handled = true;
+    }
+
+    private async void MediaDropTarget_Drop(object sender, DragEventArgs e)
+    {
+        DropHintOverlay.Visibility = Visibility.Collapsed;
+        e.Handled = true;
+
+        var paths = ReadDroppedPaths(e.Data);
+        if (paths is null || paths.Length == 0)
+        {
+            SetStatus("请将一个本地视频文件拖到预览区。");
+            return;
+        }
+        if (paths.Length != 1)
+        {
+            SetStatus("一次只能导入一个视频，请逐个拖入。");
+            return;
+        }
+
+        var path = paths[0];
+        if (Directory.Exists(path))
+        {
+            SetStatus("预览区只接受视频文件，不支持文件夹。");
+            return;
+        }
+        if (!IsSupportedVideoPath(path))
+        {
+            SetStatus("该格式暂不支持；可导入 MP4、MKV、MOV、AVI、WebM、M4V、TS 或 MTS。");
+            return;
+        }
+        if (!File.Exists(path))
+        {
+            SetStatus("找不到拖入的视频文件，请确认文件仍在原位置。");
+            return;
+        }
+
+        await ImportMediaAsync(path);
+    }
+
+    private static string[]? ReadDroppedPaths(IDataObject data)
+    {
+        if (!data.GetDataPresent(DataFormats.FileDrop)) return null;
+        return data.GetData(DataFormats.FileDrop) as string[];
+    }
+
+    private static bool IsSupportedVideoPath(string path) => SupportedVideoExtensions.Contains(Path.GetExtension(path));
+
     private async void Import_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new OpenFileDialog
@@ -147,12 +244,25 @@ public partial class MainWindow : Window
 
     private async Task<bool> ImportMediaAsync(string path)
     {
+        if (_isImporting)
+        {
+            SetStatus("正在读取另一份素材，请稍后再导入。");
+            return false;
+        }
+        if (_activeExportTask is { IsCompleted: false })
+        {
+            SetStatus("导出期间不能替换素材，请等待导出结束。");
+            return false;
+        }
         if (!File.Exists(path))
         {
             ShowError("找不到素材", $"文件不存在：\n{path}");
             return false;
         }
 
+        _isImporting = true;
+        SetExportEditingEnabled(false);
+        ExportButton.IsEnabled = false;
         SetStatus("正在读取媒体流…");
         try
         {
@@ -216,6 +326,13 @@ public partial class MainWindow : Window
             SetStatus("读取素材失败");
             ShowError("导入失败", ex.Message);
             return false;
+        }
+        finally
+        {
+            _isImporting = false;
+            var editingEnabled = !_isClosing && _activeExportTask is not { IsCompleted: false };
+            SetExportEditingEnabled(editingEnabled);
+            ExportButton.IsEnabled = editingEnabled;
         }
     }
 
