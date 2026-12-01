@@ -1025,9 +1025,17 @@ pub(crate) fn export_parsed(
     let srt_path = request.srt_path.clone().context("剪辑计划缺少 srtPath")?;
     validate_destinations(&source, &output_path, &srt_path, &plan)?;
     let mut database = open_store()?;
-    plan=database.save_revision(&plan,None).context("无法保存导出任务")?;
+    plan = database
+        .save_revision(
+            &plan,
+            options
+                .get("expected-revision")
+                .map(|v| v.parse::<u64>())
+                .transpose()?,
+        )
+        .context("无法保存导出任务")?;
     database
-        .set_job_status(&plan.job_id, "running")
+        .set_job_status(&plan.job_id, plan.revision, "running")
         .context("无法标记任务为运行中")?;
     let result = export_inner(
         options,
@@ -1044,7 +1052,7 @@ pub(crate) fn export_parsed(
         } else {
             "failed"
         };
-        if let Err(status_error) = database.set_job_status(&plan.job_id, status) {
+        if let Err(status_error) = database.set_job_status(&plan.job_id, plan.revision, status) {
             return Err(anyhow::anyhow!(
                 "{error:#}; 同时无法更新任务状态：{status_error}"
             ));
@@ -1549,6 +1557,14 @@ fn build_filter(plan: &EditPlan, audio_ordinals: &[usize]) -> Result<String> {
     }
     let seconds = |ticks: i64| format!("{:.6}", plan.time_base.ticks_to_seconds(ticks));
     let mut graph = Vec::new();
+    // Put each audio track on the common source clock before trimming. Removing its
+    // own STARTPTS first would move a deliberately delayed microphone to time zero.
+    for (track, source_ordinal) in audio_ordinals.iter().enumerate() {
+        graph.push(format!(
+            "[0:a:{source_ordinal}]aresample=async=1:first_pts=0,apad=whole_dur={}[aligned{track}]",
+            seconds(plan.source_duration_ticks)
+        ));
+    }
     if count == 1 {
         let range = &plan.keep[0];
         graph.push(format!(
@@ -1556,9 +1572,9 @@ fn build_filter(plan: &EditPlan, audio_ordinals: &[usize]) -> Result<String> {
             seconds(range.start),
             seconds(range.end)
         ));
-        for (track, source_ordinal) in audio_ordinals.iter().enumerate() {
+        for track in 0..audio_ordinals.len() {
             graph.push(format!(
-                "[0:a:{source_ordinal}]atrim=start={}:end={},asetpts=PTS-STARTPTS[aout{track}]",
+                "[aligned{track}]atrim=start={}:end={},asetpts=PTS-STARTPTS[aout{track}]",
                 seconds(range.start),
                 seconds(range.end)
             ));
@@ -1570,9 +1586,9 @@ fn build_filter(plan: &EditPlan, audio_ordinals: &[usize]) -> Result<String> {
         graph: &mut graph,
     };
     branches.split("0:v:0", "vsrc", false, 0, count);
-    for (track, source_ordinal) in audio_ordinals.iter().enumerate() {
+    for track in 0..audio_ordinals.len() {
         branches.split(
-            &format!("0:a:{source_ordinal}"),
+            &format!("aligned{track}"),
             &format!("asrc{track}_"),
             true,
             0,
@@ -1843,8 +1859,18 @@ mod tests {
     #[test]
     fn builds_audio_filters_and_concat_outputs_in_selected_order() {
         let filter = build_filter(&plan(), &[1, 0]).unwrap();
-        assert!(filter.contains("[0:a:1]asplit=2[asrc0_0][asrc0_1]"));
-        assert!(filter.contains("[0:a:0]asplit=2[asrc1_0][asrc1_1]"));
+        assert!(
+            filter.contains(
+                "[0:a:1]aresample=async=1:first_pts=0,apad=whole_dur=10.000000[aligned0]"
+            )
+        );
+        assert!(
+            filter.contains(
+                "[0:a:0]aresample=async=1:first_pts=0,apad=whole_dur=10.000000[aligned1]"
+            )
+        );
+        assert!(filter.contains("[aligned0]asplit=2[asrc0_0][asrc0_1]"));
+        assert!(filter.contains("[aligned1]asplit=2[asrc1_0][asrc1_1]"));
         assert!(
             filter
                 .contains("[v0][a0_0][a1_0][v1][a0_1][a1_1]concat=n=2:v=1:a=2[vout][aout0][aout1]")

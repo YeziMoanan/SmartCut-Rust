@@ -135,7 +135,7 @@ def verify_delivery(args, root):
     return row
 
 
-def verify_case(args, root, source, name, keep, expect_frames, expected_duration=None):
+def verify_case(args, root, source, name, keep, expect_frames, expected_duration=None, delayed=False):
     output = root / f"{name}.mp4"
     srt = root / f"{name}.srt"
     plan = root / f"{name}.json"
@@ -170,7 +170,17 @@ def verify_case(args, root, source, name, keep, expect_frames, expected_duration
     for seam in times[1:-1]:
         windows.extend((seam - 0.025, seam))
     for track, freq in enumerate((440, 880)):
-        verify_audio(args.ffmpeg, output, track, freq, windows)
+        if delayed and track == 1:
+            # The second track starts at source second 2. In [1,3)+[8,10)
+            # its first second is absent and belongs to the silence on the output clock.
+            silence = array("h")
+            silence.frombytes(run(args.ffmpeg, "-v", "error", "-ss", "0.1", "-i", output,
+                                  "-t", "0.65", "-map", "0:a:1", "-f", "s16le", "-"))
+            if not silence or max(abs(v) for v in silence) > 20:
+                raise AssertionError("delayed track started too early")
+            verify_audio(args.ffmpeg, output, track, freq, [1.05, 1.975, 2.0, 3.95])
+        else:
+            verify_audio(args.ffmpeg, output, track, freq, windows)
     cue_ms = round(times[-2] * 1000)
     stamp = f"00:00:{cue_ms // 1000:02d},{cue_ms % 1000:03d}"
     if stamp not in srt.read_text(encoding="utf-8-sig"):
@@ -214,6 +224,10 @@ def main():
         run(args.ffmpeg, "-v", "error", "-i", short, "-map", "0", "-c", "copy",
             "-output_ts_offset", "5", shifted)
         results.append(verify_case(args, root, shifted, "shifted-pts", [(1, 3), (8, 10)], 120))
+        delayed = root / "delayed-a2.mov"
+        run(args.ffmpeg, "-v", "error", "-i", short, "-itsoffset", "2", "-i", short,
+            "-map", "0:v", "-map", "0:a:0", "-map", "1:a:1", "-c", "copy", "-t", "12", delayed)
+        results.append(verify_case(args, root, delayed, "delayed-a2", [(1, 3), (8, 10)], 120, delayed=True))
     if args.report:
         args.report.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 
