@@ -97,9 +97,11 @@ def main():
         extra.write_text(json.dumps(dict(keep_ratio=0.52,cut_level="light",edit_mode="general",llm_api_key=confidential,trailing="value")),encoding="utf-8")
         res = inspect("settings",extra)
         assert res["unrecognizedFields"] == 1 and confidential not in json.dumps(res)
-        apply("settings",extra,res["sha256"])
+        assert res["preferences"] == dict(keepPercent=52,gameMode=False)
+        imported = apply("settings",extra,res["sha256"])
         prefs = call("legacy-migrate","--action","preferences")["preferences"]
         assert prefs == dict(asrModelHint="large-v3",keepPercent=52,gameMode=False)
+        assert imported["preferences"] == prefs and confidential not in json.dumps(imported)
         assert call("diagnostics")["legacyEditPreferences"] == prefs
         assert confidential.encode() not in (root/"state.db").read_bytes()
         extra.write_text('{"cut_level":"heavy"}',encoding="utf-8")

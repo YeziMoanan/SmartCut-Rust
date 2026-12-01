@@ -21,10 +21,15 @@ public partial class MainWindow
 
     private void ApplyLegacyPreferences(JsonElement prefs)
     {
+        if (prefs.ValueKind != JsonValueKind.Object) return;
+        _restoredLegacyPreferences = true;
         if (prefs.TryGetProperty("keepPercent", out var ratio)) CandidateCard.CandidatePercent.Value = ratio.GetInt32();
         if (prefs.TryGetProperty("gameMode", out var mode)) CandidateCard.GameMode.IsChecked = mode.GetBoolean();
         if (prefs.TryGetProperty("asrModelHint", out var model))
-            ModelInspectionStatus.Text = $"旧设置的识别档位为 {model.GetString()}。请选择相应模型目录。";
+        {
+            LegacyModelHint.Text = $"旧设置中的识别模型：{model.GetString()}";
+            LegacyModelHint.Visibility = Visibility.Visible;
+        }
     }
 
     private async void LegacyMigration_Click(object sender, RoutedEventArgs e)

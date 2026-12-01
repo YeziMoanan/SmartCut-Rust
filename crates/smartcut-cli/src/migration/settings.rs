@@ -85,6 +85,7 @@ pub(super) fn process(data: &Value, apply: bool) -> Result<Value> {
             db.compare_setting(SETTING, previous.as_deref(), &merged.to_string())?,
             "偏好已被另一个窗口修改，请重试"
         );
+        mapped = merged;
     }
     Ok(json!({"preferences":mapped, "notes":notes, "unrecognizedFields":obj.len()-recognized}))
 }
