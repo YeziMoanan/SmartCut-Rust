@@ -1,12 +1,16 @@
 <Window x:Class="SmartCut.Desktop.Views.DeliveryWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="成片分轨与混音" Width="490" Height="465"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="成片与工程交付" Width="510" Height="560"
         MinWidth="450" MinHeight="430" WindowStartupLocation="CenterOwner" Background="#F5F6FA"
         FontFamily="Microsoft YaHei UI, Segoe UI" Closing="Window_Closing">
   <Grid Margin="22">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <StackPanel><TextBlock FontSize="24" FontWeight="SemiBold" Text="成片分轨与混音"/>
-      <TextBlock Text="选用此任务上次导出的 MP4 和同步字幕。" Foreground="#566171" Margin="0,6,0,14"/></StackPanel>
+    <StackPanel><TextBlock FontSize="24" FontWeight="SemiBold" Text="成片与工程交付"/>
+      <TextBlock x:Name="RevisionLabel" Foreground="#566171" Margin="0,6,0,14"/></StackPanel>
     <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"><Border Background="White" CornerRadius="14" Padding="16"><StackPanel x:Name="Options">
+      <Button Content="准备 Premiere 可编辑工程…" Click="Premiere_Click" HorizontalAlignment="Left" Padding="12,6" />
+      <TextBlock Text="选择 Premiere 面板保存的序列快照，生成工程交付文件夹。" TextWrapping="Wrap" Foreground="#566171" Margin="0,6,0,14"/>
+      <Separator Margin="0,0,0,12"/>
+      <TextBlock Text="上次导出的 MP4" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,10"/>
       <CheckBox x:Name="Stems" Content="逐轨导出 WAV" IsChecked="True" Margin="0,0,0,12"/>
       <CheckBox x:Name="Burn" Content="把本次交付的字幕烧录到画面" Margin="0,0,0,12"/>
       <CheckBox x:Name="Fade" Content="在剪切点加入淡黑转场" Margin="0,0,0,12"/>
@@ -24,7 +28,7 @@
     <TextBlock Grid.Row="2" x:Name="Status" TextWrapping="Wrap" Margin="0,12" Foreground="#30415E"/>
     <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right">
       <Button x:Name="CloseButton" Content="关闭" Click="Close_Click" Padding="14,6" Margin="0,0,8,0"/>
-      <Button x:Name="Generate" Content="选择目录并导出…" Click="Generate_Click" Padding="14,6" IsDefault="True"/>
+      <Button x:Name="Generate" Content="导出成片…" Click="Generate_Click" Padding="14,6" IsDefault="True"/>
     </StackPanel>
   </Grid>
 </Window>

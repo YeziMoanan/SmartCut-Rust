@@ -9,14 +9,17 @@ namespace SmartCut.Desktop.Views;
 public partial class DeliveryWindow : Window
 {
     private readonly string _job;
+    private readonly ulong _revision;
     private readonly Func<string[], CancellationToken, Task> _run;
     private string? _music;
     private CancellationTokenSource? _running;
 
-    public DeliveryWindow(string job, Func<string[], CancellationToken, Task> run)
+    public DeliveryWindow(string job, ulong revision, Func<string[], CancellationToken, Task> run)
     {
         InitializeComponent();
         _job = job;
+        _revision = revision;
+        RevisionLabel.Text = $"工程交付使用当前草稿的第 {revision} 次修订。";
         _run = run;
     }
 
@@ -82,6 +85,19 @@ public partial class DeliveryWindow : Window
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
 
+    private async void Premiere_Click(object sender, RoutedEventArgs e)
+    {
+        var snapshot = new OpenFileDialog { Title = "选择 Premiere 序列快照", Filter = "序列快照 (*.json)|*.json" };
+        if (snapshot.ShowDialog(this) != true) return;
+        var folder = new OpenFolderDialog { Title = "选择 Premiere 交付包的父目录" };
+        if (folder.ShowDialog(this) != true) return;
+        var directory = Path.Combine(folder.FolderName, $"SmartCut-Premiere-{DateTime.Now:yyyyMMdd-HHmmss-fff}");
+        await RunExportAsync(["premiere-prepare", "--id", _job, "--revision", _revision.ToString(CultureInfo.InvariantCulture),
+            "--snapshot", snapshot.FileName, "--directory", directory],
+            "正在核对序列、备份原工程并生成可编辑剪点…",
+            $"交付包已生成。回到 Premiere 面板，点“检查交付文件夹”并选择 {directory}");
+    }
+
     private async void Generate_Click(object sender, RoutedEventArgs e)
     {
         if (Stems.IsChecked != true && Burn.IsChecked != true && Fade.IsChecked != true && Normalize.IsChecked != true && _music == null)
@@ -98,12 +114,17 @@ public partial class DeliveryWindow : Window
             "--fade", Fade.IsChecked == true ? "true" : "false",
             "--normalize", Normalize.IsChecked == true ? "true" : "false" };
         if (_music != null) args.AddRange(["--bgm", _music, "--bgm-db", Gain.Value.ToString("0", CultureInfo.InvariantCulture)]);
+        await RunExportAsync(args.ToArray(), "正在校验已交付文件并生成新版本…", $"已生成交付包：{dir}");
+    }
+
+    private async Task RunExportAsync(string[] args, string progress, string success)
+    {
         using var cancel = new CancellationTokenSource();
         _running = cancel;
         Options.IsEnabled = Generate.IsEnabled = false;
         CloseButton.Content = "取消交付";
-        Status.Text = "正在校验已交付文件并生成新版本…";
-        try { await _run(args.ToArray(), cancel.Token); Status.Text = $"已生成交付包：{dir}"; }
+        Status.Text = progress;
+        try { await _run(args, cancel.Token); Status.Text = success; }
         catch (OperationCanceledException) { Status.Text = "已取消交付。"; }
         catch (Exception ex) { Status.Text = ex.Message; }
         finally

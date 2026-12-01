@@ -16,3 +16,4 @@ serde.workspace = true
 serde_json.workspace = true
 smartcut-core = { path = "../smartcut-core" }
 smartcut-store = { path = "../smartcut-store" }
+smartcut-premiere = { path = "../smartcut-premiere" }

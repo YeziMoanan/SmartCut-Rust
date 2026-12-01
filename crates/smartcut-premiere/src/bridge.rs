@@ -398,6 +398,28 @@ pub fn prepare(
     dir: &Path,
     traditional: Option<&Path>,
 ) -> Result<()> {
+    let plan = text_file(plan_path)?;
+    let probe = json_file(probe_path)?;
+    let traditional = traditional.map(text_file).transpose()?;
+    prepare_reviewed(
+        snapshot_path,
+        &plan,
+        &probe,
+        dir,
+        None,
+        traditional.as_deref(),
+    )
+}
+
+/// Consume one frozen plan and optional matching subtitle translations.
+pub fn prepare_reviewed(
+    snapshot_path: &Path,
+    plan_text: &str,
+    probe: &Value,
+    dir: &Path,
+    simplified_translation: Option<&str>,
+    traditional: Option<&str>,
+) -> Result<()> {
     let snapshot_value = json_file(snapshot_path)?;
     let snap: Snapshot = serde_json::from_value(snapshot_value.clone())?;
     ensure!(
@@ -409,8 +431,7 @@ pub fn prepare(
         snap.video.len() == 1 && snap.audio.len() <= 1,
         "仅支持一段视频和至多一段同步音频"
     );
-    let plan_text = text_file(plan_path)?;
-    let raw_plan: Value = serde_json::from_str(&plan_text)?;
+    let raw_plan: Value = serde_json::from_str(plan_text)?;
     let params: Plan = serde_json::from_value(raw_plan.get("plan").unwrap_or(&raw_plan).clone())?;
     let plan = edit_plan(&params)?;
     let project = Path::new(&snap.project_path);
@@ -423,7 +444,7 @@ pub fn prepare(
     );
     let source = canonical(Path::new(&plan.source_path))?;
     let rate = Rate::parse(&snap.ticks_per_frame)?;
-    let media = Media::from_probe(&json_file(probe_path)?, &plan, rate, &source)?;
+    let media = Media::from_probe(probe, &plan, rate, &source)?;
     ensure!(
         snap.width == media.width && snap.height == media.height,
         "源与序列尺寸不同，请先确认缩放策略"
@@ -440,12 +461,12 @@ pub fn prepare(
         "交付音频未出现在序列快照中"
     );
     let (xml, rows, frames) = make_xml(&plan, &window, rate, &media)?;
-    let simplified = plan.srt();
-    let translated = traditional.map(text_file).transpose()?;
-    if let Some(srt) = &translated {
+    let source_srt = plan.srt();
+    let simplified = simplified_translation.unwrap_or(&source_srt);
+    for srt in [simplified_translation, traditional].into_iter().flatten() {
         ensure!(
-            !simplified.is_empty() && cue_times(srt)? == cue_times(&simplified)?,
-            "繁体字幕需要与计划逐条对齐"
+            !source_srt.is_empty() && cue_times(srt)? == cue_times(&source_srt)?,
+            "简繁字幕需要与计划逐条对齐"
         );
     }
     let original_hash = hash_file(project)?;
@@ -462,20 +483,21 @@ pub fn prepare(
     if !simplified.is_empty() {
         write_new(&dir.join("simplified.srt"), simplified.as_bytes())?;
     }
-    if let Some(srt) = &translated {
+    if let Some(srt) = traditional {
         write_new(&dir.join("traditional.srt"), srt.as_bytes())?;
     }
     let emitted_cues = if simplified.is_empty() {
         0
     } else {
-        cue_times(&simplified)?.len()
+        cue_times(simplified)?.len()
     };
     let manifest = json!({
         "schema":1, "snapshot":snapshot_value, "originalSha256":original_hash,
         "planTextSha256":format!("{:x}", Sha256::digest(plan_text.as_bytes())),
+        "planRevision":raw_plan.get("plan").unwrap_or(&raw_plan).get("revision"),
         "segments":rows, "outputFrames":frames, "ticksPerFrame":rate.tpf.to_string(),
         "audio":media.channels.is_some(), "simplified":!simplified.is_empty(),
-        "traditional":translated.is_some(), "omittedSubtitles":plan.subtitles.len()-emitted_cues
+        "traditional":traditional.is_some(), "omittedSubtitles":plan.subtitles.len()-emitted_cues
     });
     write_new(
         &dir.join("handoff.json"),

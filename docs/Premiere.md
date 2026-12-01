@@ -5,25 +5,18 @@ Rust 根据当前任务的保留段生成一条引用原素材的剪辑序列。
 ## 从桌面计划生成工程
 
 1. 在 Premiere 保存工程并激活源序列。通过 Adobe UXP Developer Tool 的 **Add Plugin** 选择本仓库的 `premiere/panel/manifest.json`，再选 **Load**。根据 Adobe API 版本声明，面板目标为 Premiere Pro 25.6 起的 Windows 桌面版。实际宿主版本验收待完成。
-2. 打开 SmartCut 剪辑交付面板，点“保存序列快照”，保存为 `snapshot.json`。在 SmartCut 桌面为同一源文件完成选段并保存草稿。在 `list-jobs` 找到任务 ID。
-3. 在 PowerShell 7 从仓库根目录运行以下命令，按实际任务、源文件和输出位置替换参数。媒体工具沿用 SmartCut 的配置。保留点需落在源帧边界，桌面毫秒舍入允许 0.5 ms 误差。
+2. 打开 SmartCut 剪辑交付面板，点“保存序列快照”，保存为 `snapshot.json`。在 SmartCut 桌面打开同一源文件，复核保留段和字幕。
+3. 选择“成片与工程交付 → 准备 Premiere 可编辑工程”，选取序列快照和交付包的父目录。桌面会冻结草稿修订并读取素材的帧率和音轨，用它生成硬切 XML、备份及完整保留字幕的简繁 SRT。可以直接从草稿交付，无须先导出 MP4。剪点需落在源帧边界，允许桌面时间显示的 0.5 ms 舍入误差。
+4. 回到面板，点“检查交付文件夹”，选择刚生成的 `SmartCut-Premiere-…` 交付文件夹。检查片段数量、字幕条数及省略条数，点“另存工程并导入剪辑序列”。面板在副本中核对每段的源文件、源入出点、成片入出点和轨道数量，保存后将字幕导入项目箱。选择所需语言，将 SRT 从项目箱拖到新序列时间零点。
+5. 新工程位于交付文件夹中的 `Premiere delivery/SmartCut Edit.prproj`。重开副本，检查声音和字幕，再移动和延长一个片段。如果转移了素材，使用 Premiere 的 Link Media 指向原素材。运行 `smartcut-premiere verify-original delivery` 比对原工程、准备时的 SHA-256 和 `original-backup.prproj`。保存的原工程之后如有独立编辑，比对会正确报告变化。
+
+从终端也可使用相同流程。用 `smartcut-cli list-jobs` 找到任务 ID，并用 `load-plan --id ID` 查到要交付的修订号。
 
 ```powershell
-cargo build --release -p smartcut-cli -p smartcut-premiere
-$cli = '.\target\release\smartcut-cli.exe'
-$bridge = '.\target\release\smartcut-premiere.exe'
-& $cli list-jobs
-& $cli load-plan --id '任务ID' | Set-Content -Encoding utf8 plan-envelope.json
-& $cli probe --input 'D:\素材\口播.mp4' | Set-Content -Encoding utf8 probe.json
-(Get-Content -Raw plan-envelope.json | ConvertFrom-Json).plan | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 plan.json
-& $cli subtitle-bundle --plan plan.json --directory captions
-& $bridge prepare snapshot.json plan.json probe.json delivery captions/traditional.srt
+smartcut-cli premiere-prepare --id JOB_ID --revision 3 --snapshot snapshot.json --directory delivery
 ```
 
-   没有字幕时跳过 `subtitle-bundle`，并省略 `prepare` 最后一个参数。简体文件由共享 EditPlan 生成。繁体文件可来自字幕导出或人工校订，必须与计划逐条同时间。交付目录必须是一个尚不存在的目录。
-
-4. 回到面板，点“检查交付文件夹”，选择 `delivery`。检查片段数量、字幕条数及省略条数，点“另存工程并导入剪辑序列”。面板在副本中核对每段的源文件、源入出点、成片入出点和轨道数量，保存后将字幕导入项目箱。选择所需语言，将 SRT 从项目箱拖到新序列时间零点。
-5. 新工程位于 `delivery/Premiere delivery/SmartCut Edit.prproj`。重开副本，检查声音和字幕，再移动和延长一个片段。如果转移了素材，使用 Premiere 的 Link Media 指向原素材。运行 `smartcut-premiere verify-original delivery` 比对原工程、准备时的 SHA-256 和 `original-backup.prproj`。保存的原工程之后如有独立编辑，比对会正确报告变化。
+已有单独的快照、计划、探测结果或经人工校对的繁体 SRT 时，可运行 `smartcut-premiere prepare snapshot.json plan.json probe.json delivery [traditional.srt]`。独立命令把计划中的字幕原文写入 `simplified.srt`，繁体文件需与其逐条同时间。交付文件夹必须尚不存在。
 
 ## 支持矩阵与恢复
 

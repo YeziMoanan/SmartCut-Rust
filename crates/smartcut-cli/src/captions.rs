@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, fs, path::Path};
 
 #[cfg(windows)]
-fn convert(text: &str, traditional: bool) -> Result<String> {
+pub(crate) fn convert(text: &str, traditional: bool) -> Result<String> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LCMapStringEx(
@@ -53,7 +53,7 @@ fn convert(text: &str, traditional: bool) -> Result<String> {
 }
 
 #[cfg(not(windows))]
-fn convert(_: &str, _: bool) -> Result<String> {
+pub(crate) fn convert(_: &str, _: bool) -> Result<String> {
     anyhow::bail!("简繁转换需要 Windows 字形映射服务")
 }
 

@@ -53,6 +53,8 @@ jobs:
       - name: Check desktop pipe handshake
         shell: pwsh
         run: ./scripts/verify-pipe.ps1
+      - name: Verify desktop Premiere handoff on real source video
+        run: python scripts/verify-premiere.py --cli target/debug/smartcut-cli.exe
       - name: Test Premiere panel with host fixtures
         run: node --test premiere/tests/host.test.js
       - uses: actions/upload-artifact@v4

@@ -5,14 +5,15 @@ namespace SmartCut.Desktop;
 
 public partial class MainWindow
 {
-    private void Delivery_Click(object sender, RoutedEventArgs e)
+    private async void Delivery_Click(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(_jobId))
+        if (string.IsNullOrWhiteSpace(_sourcePath))
         {
-            SetStatus("请先导出 MP4，或从最近任务中恢复已交付的剪辑。");
+            SetStatus("请导入素材，或从最近任务中打开已保存的剪辑。");
             return;
         }
-        new DeliveryWindow(_jobId, RunDeliveryAsync) { Owner = this }.ShowDialog();
+        if (!await SaveDraftQuietlyAsync() || string.IsNullOrWhiteSpace(_jobId)) return;
+        new DeliveryWindow(_jobId, _planRevision, RunDeliveryAsync) { Owner = this }.ShowDialog();
     }
 
     private async Task RunDeliveryAsync(string[] arguments, CancellationToken cancellationToken)

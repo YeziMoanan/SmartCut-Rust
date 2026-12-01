@@ -183,11 +183,15 @@ fn print_help() {
     println!(
         "         smartcut-cli subtitle-bundle --plan FILE --directory NEW_DIR [--font-size 48]"
     );
-    println!("         smartcut-cli premiere-prepare --id JOB_ID --revision N --snapshot FILE --directory NEW_DIR");
+    println!(
+        "         smartcut-cli premiere-prepare --id JOB_ID --revision N --snapshot FILE --directory NEW_DIR"
+    );
     println!("         smartcut-cli events-after --id JOB_ID [--sequence N]");
     println!("         smartcut-cli recover-outputs --id JOB_ID [--action check|discard]");
     println!("         smartcut-cli cache --action status|set|prune|clear|backup|restore");
-    println!("         smartcut-cli delivery --id JOB_ID --directory NEW_DIR [--stems true] [--burn true] [--bgm FILE] [--normalize true]");
+    println!(
+        "         smartcut-cli delivery --id JOB_ID --directory NEW_DIR [--stems true] [--burn true] [--bgm FILE] [--normalize true]"
+    );
     println!("         smartcut-cli clear-thumbnails [--json]");
     println!(
         "         smartcut-cli queue --action list|add|add-source|run|cancel|retry|up|down [--plan FILE] [--input VIDEO --output FILE] [--id ID]"
