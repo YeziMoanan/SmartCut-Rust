@@ -96,6 +96,7 @@ fn run() -> Result<()> {
         "--help" | "-h" | "help" => print_help(),
         "diagnostics" => media::diagnostics(&options)?,
         "probe" => media::probe_command(&options)?,
+        "thumbnail" => media::thumbnail_command(&options)?,
         "save-plan" => save_plan(&options)?,
         "list-jobs" => list_jobs()?,
         "load-plan" => load_plan(&options)?,
@@ -112,6 +113,7 @@ fn print_help() {
          用法:\n\
          smartcut-cli diagnostics [--ffmpeg PATH] [--ffprobe PATH] [--json]\n\
          smartcut-cli probe --input FILE [--ffprobe PATH] [--json]\n\
+         smartcut-cli thumbnail --input FILE --time-ms N [--width PX] [--height PX] [--ffmpeg PATH] [--json]\n\
          smartcut-cli save-plan --plan FILE [--json]\n\
          smartcut-cli list-jobs [--json]\n\
          smartcut-cli load-plan --id JOB_ID [--json]\n\

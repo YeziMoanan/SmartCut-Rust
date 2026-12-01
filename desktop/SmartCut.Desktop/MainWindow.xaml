@@ -124,6 +124,16 @@
                                 <MediaElement x:Name="PreviewElement" LoadedBehavior="Manual" UnloadedBehavior="Manual"
                                               Stretch="Uniform" ScrubbingEnabled="True"
                                               MediaOpened="PreviewElement_MediaOpened" MediaFailed="PreviewElement_MediaFailed" />
+                                <Border x:Name="PreviewPosterOverlay" Background="#12151B" Visibility="Collapsed"
+                                        IsHitTestVisible="False">
+                                    <Grid>
+                                        <Image x:Name="PreviewPoster" Stretch="Uniform" SnapsToDevicePixels="True" />
+                                        <Border VerticalAlignment="Bottom" Background="#C912151B" Padding="12,8">
+                                            <TextBlock x:Name="PreviewPosterStatusText" Text="正在生成预览封面…"
+                                                       Foreground="#DCE2EC" FontSize="11" />
+                                        </Border>
+                                    </Grid>
+                                </Border>
                                 <StackPanel x:Name="PreviewEmptyState" HorizontalAlignment="Center" VerticalAlignment="Center">
                                     <Border Width="58" Height="58" CornerRadius="20" Background="#252A35" HorizontalAlignment="Center">
                                         <TextBlock Text="▶" Foreground="#AEB7C8" FontSize="23" HorizontalAlignment="Center" VerticalAlignment="Center" />

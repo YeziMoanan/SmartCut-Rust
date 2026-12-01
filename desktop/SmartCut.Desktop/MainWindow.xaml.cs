@@ -8,6 +8,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using SmartCut.Desktop.Models;
@@ -35,11 +36,22 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _previewTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private readonly SemaphoreSlim _draftSaveLock = new(1, 1);
     private CancellationTokenSource? _exportCancellation;
+    private CancellationTokenSource? _thumbnailCancellation;
+    private Task? _thumbnailTask;
     private Task? _activeExportTask;
     private string? _sourcePath;
     private string? _jobId;
+    private string? _stateDirectory;
+    private string? _databasePath;
+    private string? _storageError;
+    private string? _cacheDirectory;
+    private string? _cacheError;
+    private string? _cacheErrorCode;
+    private double? _cacheBytes;
+    private bool? _cacheImplemented;
     private double _durationSeconds;
     private bool _mediaOpened;
+    private bool _mediaFailed;
     private bool _isClosing;
     private bool _closePending;
     private bool _allowClose;
@@ -99,6 +111,7 @@ public partial class MainWindow : Window
             }
             finally
             {
+                await WaitForThumbnailAsync();
                 _allowClose = true;
                 Close();
             }
@@ -130,6 +143,8 @@ public partial class MainWindow : Window
                 }
             }
             _isClosing = true;
+            StopPreview();
+            await WaitForThumbnailAsync();
             _allowClose = true;
             Close();
             return;
@@ -141,8 +156,15 @@ public partial class MainWindow : Window
 
     private void StopPreview()
     {
+        _thumbnailCancellation?.Cancel();
         _previewTimer.Stop();
         try { PreviewElement.Stop(); } catch (InvalidOperationException) { }
+    }
+
+    private async Task WaitForThumbnailAsync()
+    {
+        _thumbnailCancellation?.Cancel();
+        if (_thumbnailTask is { IsCompleted: false }) await _thumbnailTask;
     }
 
     private void MediaDropTarget_DragOver(object sender, DragEventArgs e)
@@ -292,6 +314,10 @@ public partial class MainWindow : Window
             var outputDirectory = Path.GetDirectoryName(sourcePath) ?? Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
             var outputStem = Path.GetFileNameWithoutExtension(sourcePath) + "_剪辑";
 
+            _thumbnailCancellation?.Cancel();
+            if (_thumbnailTask is { IsCompleted: false }) await _thumbnailTask;
+            _thumbnailCancellation?.Dispose();
+            _thumbnailCancellation = new CancellationTokenSource();
             _sourcePath = sourcePath;
             _durationSeconds = durationSeconds;
             _jobId = null;
@@ -313,8 +339,13 @@ public partial class MainWindow : Window
 
             PreviewElement.Stop();
             _mediaOpened = false;
+            _mediaFailed = false;
+            PreviewPoster.Source = null;
+            PreviewPosterStatusText.Text = "正在生成预览封面…";
+            PreviewPosterOverlay.Visibility = Visibility.Visible;
             PreviewElement.Source = previewUri;
             PreviewEmptyState.Visibility = Visibility.Collapsed;
+            _thumbnailTask = LoadThumbnailAsync(sourcePath, durationSeconds, _thumbnailCancellation.Token);
             SeekSlider.Maximum = Math.Max(1, _durationSeconds);
             SeekSlider.Value = 0;
             UpdatePreviewTime();
@@ -335,6 +366,145 @@ public partial class MainWindow : Window
             ExportButton.IsEnabled = editingEnabled;
         }
     }
+
+    private async Task LoadThumbnailAsync(string sourcePath, double durationSeconds, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var timeMilliseconds = (long)Math.Round(Math.Min(durationSeconds * 500, long.MaxValue), MidpointRounding.AwayFromZero);
+            var result = await RunCliAsync(
+                WithToolPaths(["thumbnail", "--input", sourcePath, "--time-ms", timeMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture), "--json"]),
+                cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            using var document = ParseLastJson(result);
+            if (result.ExitCode != 0 || document is null || !ReadOk(document.RootElement))
+            {
+                if (string.Equals(_sourcePath, sourcePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    var failedDocument = document?.RootElement;
+                    var error = failedDocument is { } rootElement ? FindObject(rootElement, "error") : null;
+                    var message = error is { } errorObject ? FindString(errorObject, "message") : null;
+                    PreviewPosterStatusText.Text = string.IsNullOrWhiteSpace(message)
+                        ? "封面帧不可用；仍可手动设置剪辑区间"
+                        : $"封面帧不可用：{LimitText(message, 100)}";
+                    if (failedDocument is { } failedRoot) UpdateStorageDetail(failedRoot);
+                }
+                return;
+            }
+
+            var root = document.RootElement;
+            var thumbnail = FindObject(root, "thumbnail");
+            var thumbnailPath = thumbnail is { } thumbnailObject ? FindString(thumbnailObject, "path") : null;
+            if (string.IsNullOrWhiteSpace(thumbnailPath) || !File.Exists(thumbnailPath))
+                throw new InvalidDataException("Rust 核心没有返回可读取的缩略图文件。");
+
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
+            image.UriSource = new Uri(Path.GetFullPath(thumbnailPath), UriKind.Absolute);
+            image.EndInit();
+            image.Freeze();
+
+            if (!string.Equals(_sourcePath, sourcePath, StringComparison.OrdinalIgnoreCase)) return;
+            PreviewPoster.Source = image;
+            if (!_mediaOpened)
+            {
+                PreviewPosterOverlay.Visibility = Visibility.Visible;
+                PreviewPosterStatusText.Text = _mediaFailed
+                    ? "系统预览解码器不可用，已显示封面帧"
+                    : "正在打开视频预览…";
+            }
+
+            if (FindDouble(root, "cacheBytes") is { } cacheBytes)
+                UpdateStorageDetail(root, cacheBytes);
+        }
+        catch (OperationCanceledException)
+        {
+            // A newer import or window close owns the preview now.
+        }
+        catch (Exception ex)
+        {
+            if (string.Equals(_sourcePath, sourcePath, StringComparison.OrdinalIgnoreCase))
+                PreviewPosterStatusText.Text = $"封面帧不可用：{LimitText(ex.Message, 100)}";
+        }
+    }
+
+    private void UpdateStorageDetail(JsonElement root, double? cacheBytesOverride = null)
+    {
+        var storage = FindObject(root, "storage");
+        if (storage is { } value)
+        {
+            _stateDirectory = FindString(value, "stateDirectory");
+            _databasePath = FindString(value, "databasePath");
+            _storageError = FindString(value, "error");
+            UpdateCacheFields(value);
+        }
+        UpdateCacheFields(root);
+        if (cacheBytesOverride is not null) _cacheBytes = cacheBytesOverride;
+        RenderStorageDetail();
+    }
+
+    private void UpdateCacheFields(JsonElement value)
+    {
+        if (FindString(value, "cacheDirectory") is { } cacheDirectory) _cacheDirectory = cacheDirectory;
+        if (FindDouble(value, "cacheBytes") is { } cacheBytes) _cacheBytes = cacheBytes;
+        if (FindBoolean(value, "cacheImplemented") is { } cacheImplemented) _cacheImplemented = cacheImplemented;
+        if (TryGetProperty(value, "cacheError", out var cacheErrorValue))
+        {
+            if (cacheErrorValue.ValueKind == JsonValueKind.Object)
+            {
+                _cacheErrorCode = FindString(cacheErrorValue, "code");
+                _cacheError = FindString(cacheErrorValue, "message") ?? "未知缓存错误";
+            }
+            else if (cacheErrorValue.ValueKind == JsonValueKind.String)
+            {
+                _cacheErrorCode = null;
+                _cacheError = cacheErrorValue.GetString();
+            }
+            else if (cacheErrorValue.ValueKind == JsonValueKind.Null)
+            {
+                _cacheErrorCode = null;
+                _cacheError = null;
+            }
+            else
+            {
+                _cacheErrorCode = null;
+                _cacheError = "缓存诊断返回了无法识别的错误格式";
+            }
+        }
+    }
+
+    private void RenderStorageDetail()
+    {
+        var cacheLine = _cacheErrorCode == "cache_directory_missing"
+            ? "缩略图缓存：0 B · 尚未生成"
+            : _cacheError is not null
+                ? $"缩略图缓存统计不可用：{_cacheError}"
+                : _cacheImplemented == true
+                    ? $"缩略图缓存：{FormatByteCount(_cacheBytes ?? 0)}"
+                    : "缓存尚未实现";
+        var storageLine = _storageError is null
+            ? $"状态目录：{_stateDirectory ?? "未知"}\nSQLite：{_databasePath ?? "未知"}"
+            : $"无法读取应用数据位置：{_storageError}";
+        StorageDetailText.Text = $"{storageLine}\n缓存目录：{_cacheDirectory ?? "未知"}\n{cacheLine}";
+    }
+
+    private static string FormatByteCount(double bytes)
+    {
+        if (!double.IsFinite(bytes) || bytes < 0) return "未知";
+        string[] units = ["B", "KB", "MB", "GB", "TB"];
+        var unit = 0;
+        while (bytes >= 1024 && unit < units.Length - 1)
+        {
+            bytes /= 1024;
+            unit++;
+        }
+        return unit == 0 ? $"{bytes:F0} {units[unit]}" : $"{bytes:F1} {units[unit]}";
+    }
+
+    private static string LimitText(string value, int maxLength) =>
+        value.Length <= maxLength ? value : value[..maxLength] + "…";
 
     private void ReplaceAudioTracks(IEnumerable<AudioTrackDraft> tracks)
     {
@@ -420,22 +590,17 @@ public partial class MainWindow : Window
             {
                 ToolStatusText.Text = "诊断读取失败";
                 ToolDetailText.Text = result.Error.LastOrDefault() ?? "Rust 核心没有返回有效诊断。";
-                StorageDetailText.Text = "Rust CLI 未返回有效的存储位置诊断。";
+                StorageDetailText.Text = "Rust CLI 未返回有效的存储与缓存诊断。";
                 SetStatus("媒体工具诊断失败");
                 return;
             }
 
             var root = document.RootElement;
             var storage = FindPropertyByName(root, "storage");
-            var stateDirectory = storage is { } storageObject ? FindString(storageObject, "stateDirectory") : null;
-            var databasePath = storage is { } databaseObject ? FindString(databaseObject, "databasePath") : null;
-            var cacheImplemented = storage is { } cacheObject ? FindBoolean(cacheObject, "cacheImplemented") : null;
-            var storageError = storage is { } storageErrorObject ? FindString(storageErrorObject, "error") : null;
-            StorageDetailText.Text = storage is null
-                ? "当前 Rust CLI 未提供存储位置诊断。"
-                : storageError is not null
-                    ? $"无法读取应用数据位置：{storageError}"
-                    : $"状态目录：{stateDirectory ?? "未知"}\nSQLite：{databasePath ?? "未知"}\n缓存：{(cacheImplemented == false ? "当前版本尚未实现或占用缓存" : "状态未知")}";
+            if (storage is null)
+                StorageDetailText.Text = "当前 Rust CLI 未提供存储与缓存诊断。";
+            else
+                UpdateStorageDetail(root);
             if (restoreConfiguredPaths)
             {
                 FfmpegPathBox.Text = FindConfiguredToolPath(root, "ffmpeg") ?? string.Empty;
@@ -498,7 +663,7 @@ public partial class MainWindow : Window
         {
             ToolStatusText.Text = "诊断不可用";
             ToolDetailText.Text = ex.Message;
-            StorageDetailText.Text = "读取 SQLite 位置失败；缓存当前版本尚未实现。";
+            StorageDetailText.Text = "读取状态库或缓存位置失败。";
             SetStatus("媒体工具诊断失败");
         }
     }
@@ -1002,6 +1167,8 @@ public partial class MainWindow : Window
     private void PreviewElement_MediaOpened(object sender, RoutedEventArgs e)
     {
         _mediaOpened = true;
+        _mediaFailed = false;
+        PreviewPosterOverlay.Visibility = Visibility.Collapsed;
         if (PreviewElement.NaturalDuration.HasTimeSpan)
         {
             var mediaDuration = PreviewElement.NaturalDuration.TimeSpan.TotalSeconds;
@@ -1018,8 +1185,12 @@ public partial class MainWindow : Window
     private void PreviewElement_MediaFailed(object sender, ExceptionRoutedEventArgs e)
     {
         _mediaOpened = false;
+        _mediaFailed = true;
         SetStatus("Windows 当前缺少此视频的预览解码器；媒体导出仍由 FFmpeg 处理");
-        PreviewEmptyState.Visibility = Visibility.Visible;
+        PreviewPosterOverlay.Visibility = Visibility.Visible;
+        PreviewPosterStatusText.Text = PreviewPoster.Source is null
+            ? "系统预览解码器不可用，正在尝试生成封面帧…"
+            : "系统预览解码器不可用，已显示封面帧";
     }
 
     private void SeekSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)

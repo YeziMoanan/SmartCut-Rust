@@ -1,4 +1,4 @@
-use crate::{PlanFile, store};
+use crate::{PlanFile, option, store};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -7,12 +7,12 @@ use smartcut_store::ArtifactMetadata;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn executable_name(stem: &str) -> String {
     if cfg!(windows) {
@@ -172,6 +172,20 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
         ),
         Err(error) => (None, None, Some(format!("{error:#}"))),
     };
+    let (cache_directory, cache_bytes, cache_error) = match default_cache_directory() {
+        Ok(directory) => {
+            let (bytes, error) = cache_bytes_response(&directory);
+            (Some(directory.display().to_string()), bytes, error)
+        }
+        Err(error) => (
+            None,
+            None,
+            Some(cache_error(
+                "cache_directory_unavailable",
+                format!("{error:#}"),
+            )),
+        ),
+    };
     println!(
         "{}",
         serde_json::json!({
@@ -193,12 +207,375 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
             "storage": {
                 "stateDirectory": state_directory,
                 "databasePath": database_path,
-                "cacheImplemented": false,
+                "cacheDirectory": cache_directory,
+                "cacheBytes": cache_bytes,
+                "cacheImplemented": true,
+                "implementedKinds": ["thumbnail"],
+                "cacheError": cache_error,
                 "error": storage_error
             }
         })
     );
     Ok(())
+}
+
+fn default_cache_directory() -> Result<PathBuf> {
+    if let Some(base) = env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(base)
+            .join("SmartCut-Rust")
+            .join("cache")
+            .join("thumbnails"));
+    }
+    Ok(env::current_dir()?
+        .join("local-data")
+        .join("cache")
+        .join("thumbnails"))
+}
+
+fn cache_error(code: &str, message: String) -> serde_json::Value {
+    serde_json::json!({ "code": code, "message": message })
+}
+
+fn cache_bytes_response(directory: &Path) -> (Option<u64>, Option<serde_json::Value>) {
+    match fs::metadata(directory) {
+        Ok(metadata) if !metadata.is_dir() => {
+            return (
+                None,
+                Some(cache_error(
+                    "cache_path_not_directory",
+                    format!("缓存路径不是目录: {}", directory.display()),
+                )),
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (
+                Some(0),
+                Some(cache_error(
+                    "cache_directory_missing",
+                    format!("缓存目录尚未创建: {}", directory.display()),
+                )),
+            );
+        }
+        Err(error) => {
+            return (
+                None,
+                Some(cache_error(
+                    "cache_io",
+                    format!("无法读取缓存目录 {}: {error}", directory.display()),
+                )),
+            );
+        }
+        Ok(_) => {}
+    }
+    match cache_bytes(directory) {
+        Ok(bytes) => (Some(bytes), None),
+        Err(error) => (None, Some(cache_error("cache_io", format!("{error:#}")))),
+    }
+}
+
+fn cache_bytes(directory: &Path) -> Result<u64> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(error).with_context(|| format!("无法读取缓存目录 {}", directory.display()));
+        }
+    };
+    let mut total = 0_u64;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("无法读取缓存目录 {}", directory.display()))?;
+        if !entry.file_type()?.is_file() || !is_cache_jpeg_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        if !is_stable_jpeg(&path).with_context(|| format!("无法校验缓存文件 {}", path.display()))?
+        {
+            continue;
+        }
+        total = total.saturating_add(entry.metadata()?.len());
+    }
+    Ok(total)
+}
+
+fn is_cache_jpeg_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(key) = name
+        .strip_suffix(".jpg")
+        .or_else(|| name.strip_suffix(".JPG"))
+    else {
+        return false;
+    };
+    key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_stable_jpeg(path: &Path) -> Result<bool> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("无法读取缓存文件 {}", path.display()));
+        }
+    };
+    if file.metadata()?.len() < 4 {
+        return Ok(false);
+    }
+    let mut signature = [0_u8; 2];
+    file.read_exact(&mut signature)?;
+    if signature != [0xff, 0xd8] {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-2))?;
+    file.read_exact(&mut signature)?;
+    Ok(signature == [0xff, 0xd9])
+}
+
+fn hash_thumbnail_key(
+    canonical_path: &str,
+    source_bytes: u64,
+    modified_ns: &str,
+    time_ms: u64,
+    width: u32,
+    height: u32,
+    ffmpeg_version: &str,
+) -> String {
+    let mut digest = Sha256::new();
+    for field in [
+        canonical_path.as_bytes().to_vec(),
+        source_bytes.to_string().into_bytes(),
+        modified_ns.as_bytes().to_vec(),
+        time_ms.to_string().into_bytes(),
+        width.to_string().into_bytes(),
+        height.to_string().into_bytes(),
+        ffmpeg_version.as_bytes().to_vec(),
+    ] {
+        digest.update((field.len() as u64).to_le_bytes());
+        digest.update(field);
+    }
+    format!("{:x}", digest.finalize())
+}
+
+fn thumbnail_cache_key(
+    source: &Path,
+    time_ms: u64,
+    width: u32,
+    height: u32,
+    ffmpeg_version: &str,
+) -> Result<String> {
+    let canonical =
+        fs::canonicalize(source).with_context(|| format!("无法定位素材 {}", source.display()))?;
+    let metadata = fs::metadata(&canonical)
+        .with_context(|| format!("无法读取素材信息 {}", canonical.display()))?;
+    let modified = metadata
+        .modified()
+        .with_context(|| format!("无法读取素材修改时间 {}", canonical.display()))?;
+    let modified_ns = match modified.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos().to_string(),
+        Err(error) => format!("-{}", error.duration().as_nanos()),
+    };
+    Ok(hash_thumbnail_key(
+        &canonical.to_string_lossy(),
+        metadata.len(),
+        &modified_ns,
+        time_ms,
+        width,
+        height,
+        ffmpeg_version,
+    ))
+}
+
+fn thumbnail_temp_path(directory: &Path, key: &str) -> Result<PathBuf> {
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let path = directory.join(format!(
+        ".{key}.smartcut-{}-{nonce}-{sequence}.tmp.jpg",
+        std::process::id()
+    ));
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("无法创建缩略图临时文件 {}", path.display()))?;
+    Ok(path)
+}
+
+fn run_thumbnail_process(
+    command: &mut Command,
+    cancel: &Receiver<()>,
+    ffmpeg: &Path,
+) -> Result<(ExitStatus, String)> {
+    check_cancelled(cancel)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("无法启动 FFmpeg: {}", ffmpeg.display()))?;
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("无法读取 FFmpeg 诊断流");
+    };
+    let stderr_thread = std::thread::spawn(move || read_stderr_tail(stderr));
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr_tail = stderr_thread
+                    .join()
+                    .unwrap_or_else(|_| "无法读取 FFmpeg 诊断信息".to_owned());
+                return Ok((status, stderr_tail));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_thread.join();
+                return Err(error).context("检查 FFmpeg 进程状态失败");
+            }
+        }
+
+        match cancel.recv_timeout(Duration::from_millis(50)) {
+            Ok(()) => {
+                let _ = child.kill();
+                let wait_result = child.wait();
+                let _ = stderr_thread.join();
+                wait_result.context("取消后等待 FFmpeg 退出失败")?;
+                return Err(ExportCancelled.into());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+    }
+}
+
+fn create_thumbnail(
+    options: &BTreeMap<String, String>,
+    input: &Path,
+    time_ms: u64,
+    width: u32,
+    height: u32,
+) -> Result<(PathBuf, bool, u64, PathBuf)> {
+    let source = fs::canonicalize(input)
+        .with_context(|| format!("素材不存在或无法定位: {}", input.display()))?;
+    if !source.is_file() {
+        bail!("素材不是文件: {}", source.display());
+    }
+    let ffmpeg = require_tool(options, "ffmpeg", "ffmpeg_path")?;
+    let ffmpeg_version = version(&ffmpeg).context("无法读取 FFmpeg 版本")?;
+    let key = thumbnail_cache_key(&source, time_ms, width, height, &ffmpeg_version)?;
+    let directory = default_cache_directory()?;
+    fs::create_dir_all(&directory)
+        .with_context(|| format!("无法创建缩略图缓存目录 {}", directory.display()))?;
+    let destination = directory.join(format!("{key}.jpg"));
+    if is_stable_jpeg(&destination)? {
+        let size = fs::metadata(&destination)?.len();
+        return Ok((destination, true, size, directory));
+    }
+    if destination.exists() {
+        fs::remove_file(&destination)
+            .with_context(|| format!("无法移除无效缩略图缓存 {}", destination.display()))?;
+    }
+
+    let temporary = thumbnail_temp_path(&directory, &key)?;
+    let _temporary_files = TemporaryFiles::new(vec![temporary.clone()]);
+    let timestamp = format!("{}.{:03}", time_ms / 1_000, time_ms % 1_000);
+    let filter = format!(
+        "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
+    );
+    let mut command = Command::new(&ffmpeg);
+    command
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            &timestamp,
+            "-i",
+        ])
+        .arg(&source)
+        .args([
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+        ])
+        .arg(filter)
+        .args(["-q:v", "4", "-f", "image2"])
+        .arg(&temporary);
+    let cancel = cancellation_receiver();
+    let (status, stderr_tail) = run_thumbnail_process(&mut command, &cancel, &ffmpeg)?;
+    if !status.success() {
+        bail!(
+            "FFmpeg 生成缩略图失败（退出码 {:?}）：{}",
+            status.code(),
+            stderr_tail
+        );
+    }
+    if !is_stable_jpeg(&temporary)? {
+        bail!("FFmpeg 没有生成有效 JPEG 缩略图");
+    }
+    if let Err(error) = fs::rename(&temporary, &destination) {
+        if is_stable_jpeg(&destination).unwrap_or(false) {
+            let _ = fs::remove_file(&temporary);
+            let size = fs::metadata(&destination)?.len();
+            return Ok((destination, true, size, directory));
+        }
+        return Err(error)
+            .with_context(|| format!("无法发布缩略图缓存文件 {}", destination.display()));
+    }
+    let size = fs::metadata(&destination)?.len();
+    Ok((destination, false, size, directory))
+}
+
+pub(crate) fn thumbnail_command(options: &BTreeMap<String, String>) -> Result<()> {
+    let input = PathBuf::from(option(options, "input")?);
+    let time_ms = option(options, "time-ms")?
+        .parse::<u64>()
+        .context("参数 --time-ms 必须是非负整数毫秒")?;
+    let width = thumbnail_dimension(options, "width", 320)?;
+    let height = thumbnail_dimension(options, "height", 180)?;
+    let (path, cache_hit, size_bytes, directory) =
+        create_thumbnail(options, &input, time_ms, width, height)?;
+    let (cache_bytes, cache_error) = cache_bytes_response(&directory);
+    println!(
+        "{}",
+        serde_json::json!({
+            "ok": true,
+            "thumbnail": {
+                "path": path,
+                "cacheHit": cache_hit,
+                "sizeBytes": size_bytes
+            },
+            "cacheDirectory": directory,
+            "cacheBytes": cache_bytes,
+            "cacheError": cache_error
+        })
+    );
+    Ok(())
+}
+
+fn thumbnail_dimension(options: &BTreeMap<String, String>, key: &str, default: u32) -> Result<u32> {
+    let Some(value) = options.get(key) else {
+        return Ok(default);
+    };
+    let dimension = value
+        .parse::<u32>()
+        .with_context(|| format!("参数 --{key} 必须是偶数像素，范围为 2 至 4096"))?;
+    if !(2..=4096).contains(&dimension) || dimension % 2 != 0 {
+        bail!("参数 --{key} 必须是偶数像素，范围为 2 至 4096");
+    }
+    Ok(dimension)
 }
 
 #[derive(Deserialize)]
@@ -980,6 +1357,15 @@ mod tests {
     use super::*;
     use smartcut_core::{TimeBase, TimeRange};
 
+    fn test_directory(name: &str) -> PathBuf {
+        static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let directory =
+            std::env::temp_dir().join(format!("smartcut-{name}-{}-{sequence}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
     fn source_media() -> serde_json::Value {
         serde_json::json!({
             "streams": [
@@ -1133,5 +1519,191 @@ mod tests {
             false,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn thumbnail_key_includes_source_metadata_time_dimensions_and_ffmpeg_version() {
+        let base = hash_thumbnail_key(
+            "C:/素材/我的 视频.mp4",
+            1234,
+            "1700000000000000000",
+            9000,
+            320,
+            180,
+            "ffmpeg version 7.0",
+        );
+        let variants = [
+            hash_thumbnail_key(
+                "C:/素材/另一个视频.mp4",
+                1234,
+                "1700000000000000000",
+                9000,
+                320,
+                180,
+                "ffmpeg version 7.0",
+            ),
+            hash_thumbnail_key(
+                "C:/素材/我的 视频.mp4",
+                1235,
+                "1700000000000000000",
+                9000,
+                320,
+                180,
+                "ffmpeg version 7.0",
+            ),
+            hash_thumbnail_key(
+                "C:/素材/我的 视频.mp4",
+                1234,
+                "1700000000000000001",
+                9000,
+                320,
+                180,
+                "ffmpeg version 7.0",
+            ),
+            hash_thumbnail_key(
+                "C:/素材/我的 视频.mp4",
+                1234,
+                "1700000000000000000",
+                9001,
+                320,
+                180,
+                "ffmpeg version 7.0",
+            ),
+            hash_thumbnail_key(
+                "C:/素材/我的 视频.mp4",
+                1234,
+                "1700000000000000000",
+                9000,
+                640,
+                180,
+                "ffmpeg version 7.0",
+            ),
+            hash_thumbnail_key(
+                "C:/素材/我的 视频.mp4",
+                1234,
+                "1700000000000000000",
+                9000,
+                320,
+                360,
+                "ffmpeg version 7.0",
+            ),
+            hash_thumbnail_key(
+                "C:/素材/我的 视频.mp4",
+                1234,
+                "1700000000000000000",
+                9000,
+                320,
+                180,
+                "ffmpeg version 7.1",
+            ),
+        ];
+        assert_eq!(base.len(), 64);
+        for variant in variants {
+            assert_ne!(base, variant);
+        }
+    }
+
+    #[test]
+    fn thumbnail_key_uses_the_canonical_source_path() {
+        let directory = test_directory("thumbnail-key");
+        let source = directory.join("素材 文件.mp4");
+        fs::write(&source, b"media").unwrap();
+        let first = thumbnail_cache_key(&source, 0, 320, 180, "ffmpeg version 7.0").unwrap();
+        let second = thumbnail_cache_key(&source, 0, 320, 180, "ffmpeg version 7.0").unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 64);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cache_usage_counts_valid_hash_named_jpegs_and_ignores_temporary_files() {
+        let directory = test_directory("thumbnail-cache-bytes");
+        let valid = directory.join(format!("{}.jpg", "a".repeat(64)));
+        fs::write(&valid, [0xff, 0xd8, 0x00, 0xff, 0xd9]).unwrap();
+        fs::write(
+            directory.join("not-a-cache-entry.jpg"),
+            [0xff, 0xd8, 0xff, 0xd9],
+        )
+        .unwrap();
+        fs::write(
+            directory.join(format!("{}.jpg", "b".repeat(64))),
+            b"partial",
+        )
+        .unwrap();
+        fs::write(
+            directory.join(format!(".{}.tmp.jpg", "c".repeat(64))),
+            [0xff, 0xd8, 0xff, 0xd9],
+        )
+        .unwrap();
+
+        assert_eq!(cache_bytes(&directory).unwrap(), 5);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn missing_cache_directory_has_zero_usage() {
+        let directory = test_directory("missing-cache").join("not-created");
+        assert_eq!(cache_bytes(&directory).unwrap(), 0);
+        let (bytes, error) = cache_bytes_response(&directory);
+        assert_eq!(bytes, Some(0));
+        assert_eq!(error.unwrap()["code"], "cache_directory_missing");
+        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn thumbnail_temporary_files_are_removed_when_generation_fails() {
+        let directory = test_directory("thumbnail-cleanup");
+        let temporary = thumbnail_temp_path(&directory, &"d".repeat(64)).unwrap();
+        assert!(temporary.exists());
+        drop(TemporaryFiles::new(vec![temporary.clone()]));
+        assert!(!temporary.exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn thumbnail_test_helper_child_process() {
+        if env::var_os("SMARTCUT_THUMBNAIL_TEST_CHILD").is_none() {
+            return;
+        }
+        let line = format!("{}\n", "x".repeat(4096));
+        let mut stderr = std::io::stderr();
+        loop {
+            if std::io::Write::write_all(&mut stderr, line.as_bytes()).is_err() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn thumbnail_cancellation_kills_child_and_cleans_temporary_file() {
+        let directory = test_directory("thumbnail-cancel");
+        let temporary = directory.join("thumbnail.tmp.jpg");
+        fs::write(&temporary, b"partial").unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let mut command = Command::new(executable);
+        command
+            .args([
+                "--exact",
+                "media::tests::thumbnail_test_helper_child_process",
+                "--nocapture",
+            ])
+            .env("SMARTCUT_THUMBNAIL_TEST_CHILD", "1");
+        let (sender, cancel) = mpsc::channel();
+        let sender_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = sender.send(());
+        });
+
+        let started = std::time::Instant::now();
+        let error = {
+            let _temporary_files = TemporaryFiles::new(vec![temporary.clone()]);
+            run_thumbnail_process(&mut command, &cancel, Path::new("test helper")).unwrap_err()
+        };
+        let elapsed = started.elapsed();
+        sender_thread.join().unwrap();
+        assert!(error.downcast_ref::<ExportCancelled>().is_some());
+        assert!(elapsed < Duration::from_secs(5));
+        assert!(!temporary.exists());
+        fs::remove_dir_all(directory).unwrap();
     }
 }
