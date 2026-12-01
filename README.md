@@ -4,7 +4,7 @@ SmartCut 是 Windows x64 桌面剪辑助手。导入视频，试听并选择人�
 
 ## 开始使用
 
-将 Windows 预览 ZIP 解压到同一目录，安装 .NET 10 Desktop Runtime，打开 `SmartCut.Desktop.exe`，在“媒体工具”选择独立安装的 FFmpeg 和 ffprobe。开发者可以从固定版本工具链直接运行。参见[使用指南](docs/使用指南.md)和[预览包说明](docs/Windows预览包.md)。
+从 [GitHub Releases](https://github.com/YeziMoanan/SmartCut-Rust/releases) 下载 Windows x64 预览 ZIP，解压到同一目录，安装 .NET 10 Desktop Runtime，打开 `SmartCut.Desktop.exe`，在“媒体工具”选择独立安装的 FFmpeg 和 ffprobe。开发者可以从固定版本工具链直接运行。参见[使用指南](docs/使用指南.md)和[预览包说明](docs/Windows预览包.md)。
 
 ```powershell
 cargo build --locked -p smartcut-cli -p smartcut-premiere

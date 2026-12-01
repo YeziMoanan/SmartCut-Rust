@@ -49,7 +49,7 @@ try {
             dotnet publish desktop/SmartCut.Desktop/SmartCut.Desktop.csproj -c Release -r win-x64 --self-contained false -o $publish "-p:Version=$version" "-p:PathMap=$source=/smartcut" -p:DebugType=None -p:DebugSymbols=false -p:Deterministic=true
             $zipName = "SmartCut-$version-win-x64-$($commit.Substring(0,12)).zip"
             $archive = Join-Path $run $zipName
-            $helper = Join-Path $PSScriptRoot 'package_payload.py'
+            $helper = Join-Path $source 'scripts/package_payload.py'
             python $helper --source $source --metadata $metadataFile --rust (Join-Path $env:CARGO_TARGET_DIR 'release') --publish $publish --dumpbin $dumpbin --commit $commit --output $archive --private-root $privateRoots
             $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($i -eq 1) { $first = $archive; $expected = $digest }
