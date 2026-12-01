@@ -1,7 +1,7 @@
 "use strict";
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { apply, inspect, requireSameSnapshot } = require("../panel/host.js");
+const { apply, inspect, checkReopened, requireSameSnapshot } = require("../panel/host.js");
 const handoff = { snapshot: { issues: [], video: [{ path: "C:\\media.mp4" }] },
     ticksPerFrame: "8467200000", audio: false, segments: [{ sourceFrames:[360,420],outputFrames:[0,60] }] };
 const files = {targetPath:"C:\\delivery\\edit.prproj", xmlPath:"C:\\delivery\\sequence.xml", srtPaths:["simp.srt","trad.srt"]};
@@ -50,4 +50,21 @@ test("host snapshot exposes reversed or muted footage before editing",async()=>{
     const snapshot=await inspect({Project:{getActiveProject:()=>({path:"project.prproj",guid:"p",getActiveSequence:()=>seq})},
         ClipProjectItem:{cast:()=>({isSequence:()=>false,isOffline:()=>false,isMergedClip:()=>false,isMulticamClip:()=>false,getMediaFilePath:()=>"a.mp4"})}});
     assert.equal(snapshot.video.length,1);assert.equal(snapshot.issues.length,2);
+});
+
+test("reopened copy verifies current cuts against the explicitly relinked media without writing", async()=>{
+    const moved = "D:\\moved\\media.mp4";
+    const item = {getProjectItem:()=>({}), getStartTime:()=>({ticks:"0"}), getEndTime:()=>({ticks:String(60n*8467200000n)}),
+        getInPoint:()=>({ticks:String(360n*8467200000n)}),getOutPoint:()=>({ticks:String(420n*8467200000n)})};
+    const sequence = {guid:"imported",name:"SmartCut",getTimebase:()=>"8467200000",getVideoTrackCount:()=>1,getAudioTrackCount:()=>0,
+        getVideoTrack:()=>({getTrackItems:()=>[item]})};
+    const project = {path:files.targetPath,getActiveSequence:()=>sequence};
+    const ppro = {Project:{getActiveProject:()=>project},ClipProjectItem:{cast:()=>({isOffline:()=>false,getMediaFilePath:()=>moved})}};
+    const hand = {...handoff, outputFrames:60, snapshot:{...handoff.snapshot,projectPath:"C:\\original.prproj",sequenceId:"source"}};
+    assert.equal((await checkReopened(ppro,hand,files.targetPath,moved)).relinked,true);
+    await assert.rejects(()=>checkReopened(ppro,hand,files.targetPath),/路径不匹配/);
+    item.getEndTime=()=>({ticks:"0"});
+    await assert.rejects(()=>checkReopened(ppro,hand,files.targetPath,moved),/剪点不匹配/);
+    project.path=hand.snapshot.projectPath;
+    await assert.rejects(()=>checkReopened(ppro,hand,files.targetPath,moved),/副本/);
 });

@@ -64,7 +64,7 @@ function requireSameSnapshot(a, b) {
     if (a.issues.length || JSON.stringify(stable(a)) !== JSON.stringify(stable(b))) throw new Error("序列内容或轨道状态已变化，请重新读取快照");
 }
 
-async function verifySequence(ppro, sequence, handoff) {
+async function verifySequence(ppro, sequence, handoff, expectedSource = handoff.snapshot.video[0].path) {
     if (String(await sequence.getTimebase()) !== handoff.ticksPerFrame) throw new Error("导入序列帧率不匹配");
     const ticks = frame => (BigInt(frame) * BigInt(handoff.ticksPerFrame)).toString();
     for (const [kind, countFn, trackFn] of [["video", "getVideoTrackCount", "getVideoTrack"], ["audio", "getAudioTrackCount", "getAudioTrack"]]) {
@@ -81,13 +81,28 @@ async function verifySequence(ppro, sequence, handoff) {
         for (let i = 0; i < groups[0].length; i++) {
             const item = groups[0][i], row = handoff.segments[i];
             const cp = await ppro.ClipProjectItem.cast(await item.getProjectItem());
-            if (!cp || await cp.isOffline() || !samePath(await cp.getMediaFilePath(), handoff.snapshot.video[0].path))
+            if (!cp || await cp.isOffline() || !samePath(await cp.getMediaFilePath(), expectedSource))
                 throw new Error("导入素材脱机或路径不匹配，请在工程副本中重链接");
             for (const [method, frame] of [["getStartTime", row.outputFrames[0]], ["getEndTime", row.outputFrames[1]], ["getInPoint", row.sourceFrames[0]], ["getOutPoint", row.sourceFrames[1]]]) {
                 if (await getTicks(item, method) !== ticks(frame)) throw new Error("导入剪点不匹配，段 " + (i + 1));
             }
         }
     }
+}
+
+// Reopen the saved delivery in Premiere, activate the SmartCut sequence, and
+// check the live host state without importing or saving anything.
+async function checkReopened(ppro, handoff, copyPath, relinkPath) {
+    const copy = await ppro.Project.getActiveProject();
+    if (!copy || !samePath(copy.path, copyPath) || samePath(copy.path, handoff.snapshot.projectPath))
+        throw new Error("请打开此交付文件夹中的 SmartCut Edit.prproj 副本");
+    const sequence = await copy.getActiveSequence();
+    if (!sequence || await identity(sequence) === handoff.snapshot.sequenceId)
+        throw new Error("请激活导入的 SmartCut 剪辑序列");
+    const expected = relinkPath || handoff.snapshot.video[0].path;
+    await verifySequence(ppro, sequence, handoff, expected);
+    return { sequence: sequence.name, source: expected, segments: handoff.segments.length,
+        outputFrames: handoff.outputFrames, relinked: !!relinkPath };
 }
 
 async function apply(ppro, handoff, files, snapshot = inspect) {
@@ -115,4 +130,4 @@ async function apply(ppro, handoff, files, snapshot = inspect) {
     return warnings;
 }
 
-module.exports = { inspect, apply, samePath, verifySequence, requireSameSnapshot };
+module.exports = { inspect, apply, checkReopened, samePath, verifySequence, requireSameSnapshot };

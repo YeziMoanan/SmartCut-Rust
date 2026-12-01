@@ -18,6 +18,12 @@ smartcut-cli premiere-prepare --id JOB_ID --revision 3 --snapshot snapshot.json 
 
 已有单独的快照、计划、探测结果或经人工校对的繁体 SRT 时，可运行 `smartcut-premiere prepare snapshot.json plan.json probe.json delivery [traditional.srt]`。独立命令把计划中的字幕原文写入 `simplified.srt`，繁体文件需与其逐条同时间。交付文件夹必须尚不存在。
 
+## 在重开的工程中复核
+
+打开交付副本，激活导入的 SmartCut 序列，在面板点“核对剪点和原素材”并选交付文件夹。面板会核对副本路径、素材在线状态、轨道数、每段的源入出点和输出入出点。成功时会显示序列名、片段数、总帧数及当前素材路径。此操作只读取宿主状态。改动过剪点的序列会报告与原来交付清单的差异。
+
+转移了素材时，先通过 Premiere 的 Link Media 重链接，再点“核对剪点和已重链接的素材”，依次选择交付文件夹和替代素材。核对后播放片段确认视频和声音内容。脚本检查所选路径和剪点，真实宿主中的观感、混音和字幕仍需人工复核。
+
 ## 支持矩阵与恢复
 
 | 范围 | 行为 |
@@ -30,7 +36,7 @@ smartcut-cli premiere-prepare --id JOB_ID --revision 3 --snapshot snapshot.json 
 
 ## 只读迁移旧版保留段
 
-支持旧版 `smartcut.edit-plan` v1 的最终 `final_render_spans`。随仓库提供由旧版 `build_plan` 生成的合成夹具。工具用当前 `probe` 的素材位置、时长、文件大小与旧记录对照，并流式核对源素材 SHA-256。剪辑比例、导演配置、字幕、模型证据与训练状态需另行恢复或重算。导入命令输出已迁移字段和待重建项。旧索引、设置和词库仍待各自格式的公开样本与兼容验收。
+支持旧版 `smartcut.edit-plan` v1 的最终 `final_render_spans`。随仓库提供由旧版 `build_plan` 生成的合成夹具。工具用当前 `probe` 的素材位置、时长、文件大小与旧记录对照，并流式核对源素材 SHA-256。剪辑比例、导演配置、字幕、模型证据与训练状态需另行恢复或重算。导入命令输出已迁移字段和待重建项。素材索引和剪辑偏好可从桌面侧栏导入，见[旧版索引与设置](旧版索引与设置.md)。
 
 ```powershell
 & $bridge import-legacy '旧版计划.json' probe.json imported-plan.json

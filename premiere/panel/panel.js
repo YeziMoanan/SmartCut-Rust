@@ -1,17 +1,17 @@
 "use strict";
 const ppro = require("premierepro");
 const { storage } = require("uxp");
-const { inspect, apply, samePath, requireSameSnapshot } = require("./host.js");
+const { inspect, apply, checkReopened, samePath, requireSameSnapshot } = require("./host.js");
 const fs = storage.localFileSystem;
 const id = value => document.getElementById(value);
 let pending = null;
 
 function action(button, run) {
     id(button).addEventListener("click", async () => {
-        for (const key of ["snapshot", "review", "apply"]) id(key).disabled = true;
+        for (const key of ["snapshot", "review", "apply", "verify", "relink"]) id(key).disabled = true;
         try { await run(); }
         catch (e) { id("status").textContent = e.message || String(e); pending = null; }
-        finally { id("snapshot").disabled = id("review").disabled = false; id("apply").disabled = !pending; }
+        finally { id("snapshot").disabled = id("review").disabled = id("verify").disabled = id("relink").disabled = false; id("apply").disabled = !pending; }
     });
 }
 
@@ -54,3 +54,27 @@ action("apply", async () => {
     id("status").textContent = "已保存 " + target + "\n" +
         (warnings.length ? warnings.join("\n") : (srts.length ? "字幕已导入项目箱，可拖入新序列的字幕轨。" : "本计划没有字幕。"));
 });
+
+
+async function checkCopy(chooseRelink) {
+    pending = null;
+    const dir = await fs.getFolder();
+    if (!dir) return;
+    const handoff = JSON.parse(await (await dir.getEntry("handoff.json")).read());
+    if (handoff.schema !== 1 || !handoff.snapshot || !Array.isArray(handoff.segments) || !handoff.segments.length)
+        throw new Error("不支持的交付清单");
+    const work = await dir.getEntry("Premiere delivery");
+    const expectedProject = await work.getEntry("SmartCut Edit.prproj");
+    let relinkPath = null;
+    if (chooseRelink) {
+        const media = await fs.getFileForOpening();
+        if (!media) return;
+        relinkPath = media.nativePath;
+    }
+    const result = await checkReopened(ppro, handoff, expectedProject.nativePath, relinkPath);
+    id("status").textContent = "已核对副本中的 " + result.sequence + "，" + result.segments +
+        " 段，" + result.outputFrames + " 帧。来源路径：" + result.source +
+        (result.relinked ? "。请播放画面和声音，确认替代素材内容。" : "。");
+}
+action("verify", () => checkCopy(false));
+action("relink", () => checkCopy(true));
