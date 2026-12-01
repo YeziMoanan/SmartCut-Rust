@@ -33,6 +33,8 @@ def audit_binary(path, dumpbin, private_roots):
     dlls = sorted(set(re.findall(r"^\s*([\w.-]+\.dll)\s*$", output, re.M | re.I)), key=str.lower)
     if any(MEDIA_LIB.search(dll) for dll in dlls):
         raise ValueError(f"Media library imported by {path.name}: {dlls}")
+    if path.name.startswith("smartcut-") and any(re.match(r"(vcruntime|msvcp|vcomp)\d", dll, re.I) for dll in dlls):
+        raise ValueError(f"The bootstrap CLI needs a system Visual C++ Redistributable: {path.name}")
     if not dlls and path.name != "SmartCut.Desktop.dll":
         raise ValueError(f"No PE dependencies reported for {path.name}")
     return dlls

@@ -213,9 +213,9 @@
                                 <Button x:Name="SaveToolsButton" Grid.Column="1" Content="保存" Style="{StaticResource ActionButton}" Padding="9,6" Click="SaveTools_Click" />
                             </Grid>
                             <TextBlock Text="检查 .NET、FFmpeg 和 ffprobe，缺少的组件会下载到当前用户目录。全新安装约 196 MB。" TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource Muted}" Margin="0,9,0,0" />
-                            <CheckBox x:Name="IncludeAsrEnvironment" Content="本地语音识别 · 约 101 MB" Margin="0,9,0,0"
+                            <CheckBox x:Name="IncludeAsrEnvironment" Content="本地语音识别 · 约 105 MB" Margin="0,9,0,0"
                                       ToolTip="准备 CPU 版 Python 和 faster-whisper。模型权重可在下方模型卡下载。"/>
-                            <CheckBox x:Name="IncludeRankEnvironment" Content="本地模型排序 · 约 35 MB" Margin="0,5,0,0"
+                            <CheckBox x:Name="IncludeRankEnvironment" Content="本地模型排序 · 约 39 MB" Margin="0,5,0,0"
                                       ToolTip="准备 CPU 版 Python 和 llama-cpp-python。模型权重可在下方模型卡下载。"/>
                             <TextBlock Text="这两项为可选功能，模型权重请在下方模型卡中选择或下载。" TextWrapping="Wrap" FontSize="10" Foreground="{StaticResource Muted}" Margin="0,3,0,0"/>
                             <WrapPanel Margin="0,9,0,0">

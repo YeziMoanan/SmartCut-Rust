@@ -44,7 +44,7 @@ function Resolve-Python([string]$candidate) {
     if ($path -match '\\Microsoft\\WindowsApps\\' -or [IO.Path]::GetExtension($path) -ine '.exe' -or -not [IO.File]::Exists($path)) { return }
     return $path
 }
-function Test-CpuPython([string]$candidate) {
+function Test-CpuPython([string]$candidate, [bool]$privateRuntime = $false) {
     if (-not $candidate) { return $false }
     # Validate the native engines and bundled VAD graph actually used by the worker.
     $probe = @'
@@ -68,6 +68,24 @@ from llama_cpp import Llama, llama_supports_mmap
 llama_supports_mmap()
 '@
     }
+    if ($privateRuntime) {
+        $probe += [Environment]::NewLine + @'
+import ctypes, pathlib
+from ctypes import wintypes
+kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+get_handle = kernel.GetModuleHandleW
+get_handle.argtypes, get_handle.restype = [wintypes.LPCWSTR], wintypes.HMODULE
+get_name = kernel.GetModuleFileNameW
+get_name.argtypes, get_name.restype = [wintypes.HMODULE,wintypes.LPWSTR,wintypes.DWORD], wintypes.DWORD
+base = pathlib.Path(sys.executable).resolve().parent
+required = ['vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll']
+required += ['msvcp140_1.dll'] if 'faster_whisper' in sys.modules else ['vcomp140.dll']
+for name in required:
+    module = get_handle(name)
+    buffer = ctypes.create_unicode_buffer(32768)
+    assert module and get_name(module,buffer,len(buffer)) and pathlib.Path(buffer.value).samefile(base / name), name
+'@
+    }
     # Windows PowerShell 5.1 represents native stderr as ErrorRecords.
     $ErrorActionPreference = 'Continue'
     & $candidate -I -B -W ignore -c $probe *> $null
@@ -87,9 +105,9 @@ function Fetch-Pin($pin, [string]$cache) {
     $name = $pin.filename
     $source = [Uri]$pin.url
     $llamaRelease = $source.AbsoluteUri -ceq 'https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.38/llama_cpp_python-0.3.38-py3-none-win_amd64.whl'
-    if ($name -cnotmatch '^[A-Za-z0-9_+.-]+\.(whl|zip)$' -or $pin.sha256 -cnotmatch '^[a-f0-9]{64}$' -or
+    if ($name -cnotmatch '^[A-Za-z0-9_+.-]+\.(whl|zip|vsix)$' -or $pin.sha256 -cnotmatch '^[a-f0-9]{64}$' -or
         [int64]$pin.bytes -lt 1 -or [int64]$pin.bytes -gt 256MB -or $source.Scheme -cne 'https' -or
-        ($source.Host -notin @('www.python.org','files.pythonhosted.org') -and -not $llamaRelease) -or
+        ($source.Host -notin @('www.python.org','files.pythonhosted.org','download.visualstudio.microsoft.com') -and -not $llamaRelease) -or
         [Uri]::UnescapeDataString($source.Segments[-1]) -cne $name) {
         throw "无效的依赖清单条目：$name"
     }
@@ -135,11 +153,26 @@ function Fetch-Pin($pin, [string]$cache) {
         } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
     }
 }
+function Install-PrivateRuntime([string]$archive, [string]$destination) {
+    # Use the five release DLLs alongside python.exe. CPython's two bundled runtime DLLs
+    # are replaced by their counterparts from the same Microsoft x64 redistributable.
+    $location = "Contents/VC/Redist/MSVC/$($manifest.vcRuntime.version)/x64/Microsoft.VC143"
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        foreach ($name in @('vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll','msvcp140_1.dll','vcomp140.dll')) {
+            $family = if ($name -eq 'vcomp140.dll') { 'OpenMP' } else { 'CRT' }
+            $member = $zip.GetEntry("$location.$family/$name")
+            if (-not $member) { throw "微软运行库缺少 $name" }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($member, (Join-Path $destination $name), $true)
+        }
+    } finally { $zip.Dispose() }
+}
 function Install-ManagedPython {
     $cache = Join-Path $managed 'downloads'
     Assert-PlainPath $cache
     [void][IO.Directory]::CreateDirectory($cache)
     $pythonZip = Fetch-Pin $manifest.python $cache
+    $vcArchive = Fetch-Pin $manifest.vcRuntime $cache
     $pipWheel = Fetch-Pin $manifest.pip $cache
     $wheelPaths = foreach ($wheel in $manifest.wheels) { Fetch-Pin $wheel $cache }
     $id = [Guid]::NewGuid().ToString('N')
@@ -149,6 +182,7 @@ function Install-ManagedPython {
     try {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [IO.Compression.ZipFile]::ExtractToDirectory($pythonZip, $stageDir)
+        Install-PrivateRuntime $vcArchive $stageDir
         # The embeddable runtime ignores user/system site-packages and environment variables.
         $site = Join-Path $stageDir 'site-packages'
         $pathSpec = [string]::Join([Environment]::NewLine, @('python312.zip','.','site-packages',''))
@@ -159,7 +193,7 @@ function Install-ManagedPython {
         & $embedded -I -B -X utf8 -c $install $pipWheel --isolated --disable-pip-version-check --quiet install --no-input --no-index --no-deps --no-cache-dir --no-compile --target $site @wheelPaths | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "${label}组件安装失败。已校验的下载可在重试时复用。" }
         Write-Step "正在验证本地${label}引擎。"
-        if (-not (Test-CpuPython $embedded)) { throw "${label}引擎未通过验证。请检查本机是否支持 x64 CPU 推理，以及 Microsoft Visual C++ x64 运行库是否已安装。" }
+        if (-not (Test-CpuPython $embedded $true)) { throw "本地${label}引擎或专用运行库未通过验证。请检查 Windows x64 和 CPU 兼容性后重试。" }
         [IO.Directory]::Move($stageDir, $finalDir)
         Save-Json $pointer @{version=$newName}
         return (Join-Path $finalDir 'python.exe')
@@ -194,6 +228,10 @@ try {
     $selected = Resolve-Python $PythonPath
     Write-Step "正在检查本地 Python 与${label}引擎。"
     $sourceKind = 'existing'
+    if ($selected -and $selected.StartsWith(($managed + '\'), [StringComparison]::OrdinalIgnoreCase)) {
+        # Revalidate managed installations against this release's manifest and private DLL paths.
+        $selected = $null
+    }
     if (-not (Test-CpuPython $selected)) {
         $selected = $null
         $sourceKind = 'managed'
@@ -203,7 +241,7 @@ try {
             if ($active -cmatch "^$fingerprint-[0-9a-f]{32}$") {
                 $previous = Join-Path (Join-Path $managed $active) 'python.exe'
                 Assert-PlainPath $previous
-                if ([IO.File]::Exists($previous) -and (Test-CpuPython $previous)) { $selected = $previous }
+                if ([IO.File]::Exists($previous) -and (Test-CpuPython $previous $true)) { $selected = $previous }
             }
         }
         if (-not $selected) { $selected = Install-ManagedPython }

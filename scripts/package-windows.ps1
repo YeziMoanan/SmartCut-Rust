@@ -42,7 +42,7 @@ try {
             $rustInfo = rustc -vV | Out-String
             if ($rustInfo -notmatch 'host: x86_64-pc-windows-msvc') { throw 'Select the Windows x64 MSVC Rust toolchain.' }
             $env:CARGO_TARGET_DIR = Join-Path $run 'rust'
-            $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$source=/smartcut", "--remap-path-prefix=$cargoBase=/cargo", "--remap-path-prefix=$run=/build", '-C', 'link-arg=/Brepro', '-C', 'link-arg=/PDBALTPATH:%_PDB%') -join [char]31
+            $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$source=/smartcut", "--remap-path-prefix=$cargoBase=/cargo", "--remap-path-prefix=$run=/build", '-C', 'target-feature=+crt-static', '-C', 'link-arg=/Brepro', '-C', 'link-arg=/PDBALTPATH:%_PDB%') -join [char]31
             $env:_CL_ = "$oldClFlags /Brepro /pathmap:`"$source=/smartcut`" /pathmap:`"$cargoBase=/cargo`" /pathmap:`"$run=/build`""
             cargo build --release --locked -p smartcut-cli -p smartcut-premiere
             $publish = Join-Path $run 'wpf'
