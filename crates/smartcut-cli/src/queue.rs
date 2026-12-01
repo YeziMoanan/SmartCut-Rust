@@ -51,6 +51,7 @@ fn full_plan(options: &Options) -> Result<EditPlan> {
     let ffprobe = media::require_tool(options, "ffprobe", "ffprobe_path")?;
     let (_, duration) = media::probe_file(&source, &ffprobe)?;
     let request = PlanFile {
+        cut_review: None,
         schema_version: crate::SCHEMA_VERSION,
         job_id: Some(new_job_id()),
         source_path: source,
@@ -73,6 +74,7 @@ fn full_plan(options: &Options) -> Result<EditPlan> {
 fn enqueue(mut plan: EditPlan) -> Result<()> {
     // Each export owns its job and frozen copy, independently from later edits to the draft.
     plan.job_id = format!("queue-{}", new_job_id());
+    plan.cut_review = None;
     ensure!(!plan.keep.is_empty(), "请至少选择一个区间");
     let source = Path::new(&plan.source_path);
     ensure!(source.is_absolute(), "队列需要绝对素材路径");

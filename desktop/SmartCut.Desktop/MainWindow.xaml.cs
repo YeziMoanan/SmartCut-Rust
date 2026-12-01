@@ -85,6 +85,11 @@ public partial class MainWindow : Window
 
     private async void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        if (_savingCandidate) {
+            e.Cancel = true;
+            SetStatus("正在保存候选及审片记录，请稍后关闭。");
+            return;
+        }
         if (_isImporting || (_restoringPlan && _activeTranscriptionTask is not { IsCompleted: false }))
         {
             e.Cancel = true;
@@ -430,6 +435,7 @@ public partial class MainWindow : Window
             _sourcePath = sourcePath;
             _durationSeconds = durationSeconds;
             _jobId = null;
+            _appliedEvidence = _undoEvidence = null;
             _planRevision = 0;
             RestoreManualLocks([]);
             HeaderProjectName.Text = Path.GetFileName(path);
@@ -644,6 +650,7 @@ public partial class MainWindow : Window
 
         AudioTracksEmptyText.Visibility = AudioTracks.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         SetContinuousChoices();
+        ResetAuxiliaryChoices();
         UpdateAudioTrackSelectionSummary();
     }
 
@@ -668,6 +675,8 @@ public partial class MainWindow : Window
             {
                 _suppressAudioSelectionEvents = false;
             }
+            ResetAuxiliaryChoices();
+            UpdateCandidateControls();
             await StopTranscriptionAsync();
             await StopAudioPreviewAsync();
         }
@@ -1645,6 +1654,7 @@ public partial class MainWindow : Window
             SetContinuousChoices(plan.ContinuousAudio);
             foreach (var segment in plan.Keep.OrderBy(segment => segment.StartSeconds))
                 Keeps.Add(new KeepSegment { Number = Keeps.Count + 1, StartSeconds = segment.StartSeconds, EndSeconds = segment.EndSeconds });
+            _appliedEvidence = plan.CutReview;
             Subtitles.ReplaceAll(plan.Subtitles.OrderBy(item => item.StartSeconds).ThenBy(item => item.EndSeconds)
                 .Select(item => new SubtitleDraft { StartSeconds = item.StartSeconds, EndSeconds = item.EndSeconds, Text = item.Text, Words = item.Words }).ToArray());
             if (!string.IsNullOrWhiteSpace(plan.OutputPath)) OutputPathBox.Text = plan.OutputPath;
@@ -1737,7 +1747,7 @@ public partial class MainWindow : Window
         PreviewTimeText.Text = $"{FormatClock(current)} / {FormatClock(_durationSeconds)}";
     }
 
-    private async Task<bool> SaveDraftQuietlyAsync(CancellationToken cancellationToken = default)
+    private async Task<bool> SaveDraftQuietlyAsync(CancellationToken cancellationToken = default, CandidateWrite? candidate = null)
     {
         if (string.IsNullOrWhiteSpace(_sourcePath) || _durationSeconds <= 0 || _isClosing) return true;
         await _draftSaveLock.WaitAsync(cancellationToken);
@@ -1746,13 +1756,16 @@ public partial class MainWindow : Window
             if (_isClosing) return true;
             CommitGridEdits();
             SortSubtitles();
-            var planPath = await WritePlanFileAsync(OutputPathBox.Text, Path.ChangeExtension(OutputPathBox.Text, ".srt"));
+            var planPath = await WritePlanFileAsync(OutputPathBox.Text, Path.ChangeExtension(OutputPathBox.Text, ".srt"), candidate);
             cancellationToken.ThrowIfCancellationRequested();
             var result = await RunCliAsync(WithToolPaths(["save-plan", "--plan", planPath, "--expected-revision", _planRevision.ToString(System.Globalization.CultureInfo.InvariantCulture), "--json"]), cancellationToken);
             using var document = ParseLastJson(result);
             if (result.ExitCode == 0 && document is not null && ReadOk(document.RootElement))
             {
-                _planRevision = document.RootElement.GetProperty("plan").GetProperty("revision").GetUInt64();
+                var saved = document.RootElement.GetProperty("plan");
+                _planRevision = saved.GetProperty("revision").GetUInt64();
+                if (candidate is null && !saved.TryGetProperty("cutReview", out _))
+                    _appliedEvidence = null;
                 _jobId = FindString(document.RootElement, "jobId", "job_id", "id") ?? _jobId;
                 return true;
             }
@@ -1774,7 +1787,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task<string> WritePlanFileAsync(string outputPath, string srtPath)
+    private async Task<string> WritePlanFileAsync(string outputPath, string srtPath, CandidateWrite? candidate = null)
     {
         if (string.IsNullOrWhiteSpace(_sourcePath)) throw new InvalidOperationException("尚未选择素材。");
         var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SmartCut-Rust", "staging");
@@ -1782,6 +1795,9 @@ public partial class MainWindow : Window
         var id = string.IsNullOrWhiteSpace(_jobId) ? Guid.NewGuid().ToString("N") : _jobId;
         _jobId = id;
         var path = Path.Combine(directory, $"plan-{_sessionFile}.json");
+        var keep = candidate?.Keep ?? Keeps.OrderBy(segment => segment.StartSeconds)
+            .Select(segment => new KeepDto(segment.StartSeconds, segment.EndSeconds)).ToArray();
+        var track = AudioTracks.FirstOrDefault(t => t.IsAnalysisSelected)?.StreamIndex;
         var plan = new PlanDto(
             SchemaVersion: ContinuousTrackBox.SelectedItem is ContinuousOption { Stream: not null } ? 4 : 3,
             JobId: id,
@@ -1789,8 +1805,8 @@ public partial class MainWindow : Window
             DurationSeconds: _durationSeconds,
             OutputPath: outputPath?.Trim() ?? string.Empty,
             SrtPath: srtPath?.Trim() ?? string.Empty,
-            Keep: Keeps.OrderBy(segment => segment.StartSeconds)
-                .Select(segment => new KeepDto(segment.StartSeconds, segment.EndSeconds)).ToArray(),
+            Keep: keep,
+            CutReview: candidate is null ? CurrentEvidence(id, _sourcePath, keep, track) : candidate.Review,
             Subtitles: Subtitles
                 .Where(subtitle => !string.IsNullOrWhiteSpace(subtitle.Text))
                 .OrderBy(subtitle => subtitle.StartSeconds)
@@ -2379,7 +2395,8 @@ public partial class MainWindow : Window
         uint? AnalysisAudioStreamIndex = null,
         IReadOnlyList<KeepDto>? Locked = null,
         ulong Revision = 0,
-        ContinuousClock? ContinuousAudio = null);
+        ContinuousClock? ContinuousAudio = null,
+        CutReview? CutReview = null);
     private sealed record KeepDto(double StartSeconds, double EndSeconds);
     private sealed record SubtitleDto(double StartSeconds, double EndSeconds, string Text, TimedWord[]? Words = null);
     private sealed record ExportWarning(

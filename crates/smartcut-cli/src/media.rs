@@ -1833,6 +1833,7 @@ mod tests {
             source_path: "clip.mp4".into(),
             time_base: TimeBase::MILLISECONDS,
             source_duration_ticks: 10_000,
+            cut_review: None,
             revision: 1,
             keep: vec![TimeRange::new(0, 2_000), TimeRange::new(5_000, 7_000)],
             locked: vec![],

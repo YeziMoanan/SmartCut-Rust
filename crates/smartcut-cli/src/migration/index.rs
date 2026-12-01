@@ -72,6 +72,7 @@ pub(super) fn process(
         source_path: selected.to_string_lossy().into_owned(),
         time_base: time,
         source_duration_ticks: duration_ms,
+        cut_review: None,
         revision: 0,
         keep: vec![TimeRange::new(0, duration_ms)],
         locked: vec![],

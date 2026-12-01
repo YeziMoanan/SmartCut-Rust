@@ -7,7 +7,7 @@
             <TextBlock Text="首句、未知区间及手工保护内容优先保留。双击候选可复核源时间。" TextWrapping="Wrap" FontSize="11" Foreground="#606875" Margin="0,4,0,7" />
             <ComboBox x:Name="RankingMode" SelectedIndex="0" AutomationProperties.Name="语句优先级" Margin="0,0,0,6">
                 <ComboBoxItem Content="按源时间" Tag="rule"/>
-                <ComboBoxItem Content="本地 Qwen2.5 · GGUF" Tag="local"/>
+                <ComboBoxItem Content="本地 Qwen · GGUF" Tag="local"/>
                 <ComboBoxItem Content="OpenAI 兼容接口" Tag="openai"/>
                 <ComboBoxItem Content="Claude Messages" Tag="claude"/>
                 <ComboBoxItem Content="Gemini generateContent" Tag="gemini"/>
@@ -64,6 +64,8 @@
             </WrapPanel>
             <ListBox x:Name="LockedRows" MaxHeight="85" SelectionMode="Extended" DisplayMemberPath="Label" AutomationProperties.Name="已锁定区间"/>
             <Button x:Name="ReviewCuts" Content="按当前计划预览与审片…" Style="{StaticResource ActionButton}" Margin="0,5,0,0"/>
+            <TextBlock Text="本次候选的审片意见（可选）" Margin="0,6,0,2"/>
+            <TextBox x:Name="ReviewNote" MaxLength="1000" MaxLines="3" TextWrapping="Wrap" Style="{StaticResource Field}" AutomationProperties.Name="应用候选时保存的审片意见"/>
             <WrapPanel Margin="0,8,0,3">
                 <Button x:Name="PreviewCandidateButton" Content="生成预览" Style="{StaticResource ActionButton}" Padding="8,5" />
                 <Button x:Name="CancelCandidateButton" Visibility="Collapsed" Content="取消" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" />

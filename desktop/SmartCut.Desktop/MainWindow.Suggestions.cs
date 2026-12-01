@@ -60,7 +60,7 @@ public partial class MainWindow
         CandidateCard.RankPython.TextChanged += (_, _) => CandidateOptionsChanged();
         CandidateCard.BrowseRankModel.Click += (_, _) =>
         {
-            var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择包含单个 Qwen2.5-Instruct GGUF 文件的目录" };
+            var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择包含单个受支持 Qwen GGUF 文件的目录" };
             if (dialog.ShowDialog(this) == true) CandidateCard.RankModelDir.Text = dialog.FolderName;
         };
         CandidateCard.CancelCandidateButton.Click += (_, _) =>
@@ -150,6 +150,7 @@ public partial class MainWindow
             CandidateCard.CandidateStatus.Text = reason;
         _calculatingCandidate?.Cancel();
         _candidate = null;
+        _candidateEvidence = null;
         CandidateCard.RankReasons.ItemsSource = null;
         CandidateCard.RankReview.Visibility = Visibility.Collapsed;
         CandidateCard.SceneReview.Visibility = Visibility.Collapsed;
@@ -169,6 +170,7 @@ public partial class MainWindow
     {
         if (!_suggestionInitialized || _replacingKeeps) return;
         var hadUndo = _undoKeeps is not null;
+        _undoEvidence = null;
         DropCandidate("保留区间已变化，请重新生成预览。", true);
         if (hadUndo) CandidateCard.CandidateStatus.Text = "保留区间已重新编辑，旧的撤销记录已清除。";
         UpdateCandidateControls();
@@ -204,6 +206,7 @@ public partial class MainWindow
         CandidateCard.CandidatePercent.IsEnabled = CandidateCard.ProtectSelectedKeeps.IsEnabled = idle;
         CandidateCard.AllowQuietCuts.IsEnabled = idle && (context.Sound is { Length: > 0 } || CandidateCard.AllowQuietCuts.IsChecked == true);
         CandidateCard.PreviewCandidateButton.IsEnabled = idle && context.Source is not null &&
+            (SelectedAuxiliary is null || context.Sound is { Length: > 0 }) &&
             (context.Speech is { Length: > 0 } || (CandidateCard.GameMode.IsChecked == true && RankProvider == "rule")) &&
             (CandidateCard.ProtectSelectedKeeps.IsChecked != true || KeepGrid.SelectedItems.Count > 0) &&
             (CandidateCard.AllowQuietCuts.IsChecked != true || context.Sound is { Length: > 0 });
@@ -292,10 +295,17 @@ public partial class MainWindow
                     speech.Select(r => new CandidateSpan(CandidateMs(r.StartSeconds), CandidateMs(r.EndSeconds))).ToArray(),
                     quiet?.Where(r => r.IsQuiet).Select(r => new CandidateSpan(r.StartMs, r.EndMs)).ToArray() ?? [],
                     locked.Select(r => new CandidateSpan(CandidateMs(r.StartSeconds), CandidateMs(r.EndSeconds)))
+                        .Concat((inputs.Sound ?? []).Where(row => row.IsAuxiliary).Select(row => new CandidateSpan(row.StartMs, row.EndMs)))
                         .Concat(scenes.Select(s => new CandidateSpan(s.StartMs,s.EndMs))).ToArray(), ranking, gameMode, cachedRanking);
                 return SuggestionClient.PreviewAsync(cli, req, python, key, session.Token);
             }, session.Token);
             if (session.IsCancellationRequested || _isClosing || _closePending || inputs != CurrentCandidateInputs()) return;
+            var job = _jobId ??= Guid.NewGuid().ToString("N");
+            var stream = inputs.Track?.StreamIndex;
+            var evidence = await Task.Run(() => FreezeEvidence(job, source, stream, provider,
+                gameMode, result, speech, scenes, locked, inputs.Sound ?? []), session.Token);
+            if (session.IsCancellationRequested || _isClosing || _closePending || inputs != CurrentCandidateInputs()) return;
+            _candidateEvidence = evidence;
             _candidate = result;
             CandidateCard.CandidateGrid.ItemsSource = result.Keep;
             CandidateCard.CandidateGrid.Visibility = Visibility.Visible;
@@ -367,11 +377,25 @@ public partial class MainWindow
         if (undo ? !CandidateCard.UndoCandidateButton.IsEnabled : !CandidateCard.ApplyCandidateButton.IsEnabled) return;
         var inputs = _candidateInputs;
         var previous = Keeps.Select(k => new KeepDto(k.StartSeconds, k.EndSeconds)).ToArray();
+        var lastEvidence = _appliedEvidence;
+        var evidence = undo ? _undoEvidence : _candidateEvidence! with { Note = CandidateCard.ReviewNote.Text.Trim() };
         var next = undo ? _undoKeeps! : _candidate!.Keep.Select(k => new KeepDto(k.StartSeconds, k.EndSeconds)).ToArray();
         var nextRows = next.Select((k, i) => new KeepSegment { Number = i + 1, StartSeconds = k.StartSeconds, EndSeconds = k.EndSeconds }).ToArray();
         _savingCandidate = true;
+        SetExportEditingEnabled(false);
+        ExportButton.IsEnabled = false;
+        UpdateCandidateControls();
         try
         {
+            if (!await SaveDraftQuietlyAsync(candidate: new(next,evidence))) {
+                CandidateCard.CandidateStatus.Text = "无法保存此修订。已保留原计划和候选，请查看状态后重试。";
+                return;
+            }
+            if (_isClosing || _closePending || inputs != CurrentCandidateInputs() ||
+                !previous.SequenceEqual(Keeps.Select(k => new KeepDto(k.StartSeconds,k.EndSeconds)))) {
+                SetStatus("候选已保存为新修订。编辑器已有其他变动，可在修订历史中查看。");
+                return;
+            }
             _replacingKeeps = true;
             try
             {
@@ -381,11 +405,13 @@ public partial class MainWindow
             finally { _replacingKeeps = false; }
             DropCandidate("保留区间已更新。", false);
             _undoKeeps = undo ? null : previous;
+            _undoEvidence = undo ? null : lastEvidence;
+            _appliedEvidence = evidence;
+            CandidateCard.ReviewNote.Clear();
             UpdateCandidateControls();
-            var saved = await SaveDraftQuietlyAsync();
             if (_isClosing || _closePending || inputs != CurrentCandidateInputs()) return;
             var action = undo ? "已恢复应用前的保留区间" : $"已应用 {next.Length} 个保留区间";
-            CandidateCard.CandidateStatus.Text = saved ? action + "，草稿已保存。" : action + "，但草稿未写入数据库，请检查保存状态。";
+            CandidateCard.CandidateStatus.Text = action + $"，已保存至修订 {_planRevision}。";
         }
         catch (Exception ex)
         {
@@ -394,6 +420,10 @@ public partial class MainWindow
         finally
         {
             _savingCandidate = false;
+            if (!_isClosing && !_closePending && !_restoringPlan && !_isImporting) {
+                SetExportEditingEnabled(true);
+                ExportButton.IsEnabled = true;
+            }
             UpdateCandidateControls();
         }
     }

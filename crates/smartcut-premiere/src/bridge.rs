@@ -107,6 +107,7 @@ fn edit_plan(plan: &Plan) -> Result<EditPlan> {
         source_path: plan.source_path.clone(),
         time_base: TimeBase::MILLISECONDS,
         source_duration_ticks: millis(plan.duration_seconds)?,
+        cut_review: None,
         revision: 1,
         keep,
         locked,

@@ -1,6 +1,7 @@
 //! Shared, deterministic edit-plan and timeline types.
 
 mod caption_timeline;
+pub mod cut_review;
 pub use caption_timeline::{CaptionTimeline, CaptionWord};
 pub mod suggestion;
 
@@ -113,6 +114,8 @@ pub struct EditPlan {
     pub time_base: TimeBase,
     pub source_duration_ticks: i64,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_review: Option<cut_review::CutReview>,
     pub keep: Vec<TimeRange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locked: Vec<TimeRange>,
@@ -191,6 +194,9 @@ impl EditPlan {
             lock_end = lock.end;
         }
 
+        if let Some(review) = &self.cut_review {
+            review.validate_for(self)?;
+        }
         let mut selected_audio = BTreeSet::new();
         if let Some(indices) = &self.output_audio_stream_indices {
             for stream_index in indices {
@@ -271,6 +277,8 @@ pub fn format_srt_timestamp(seconds: f64) -> String {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PlanError {
+    #[error("审片依据的任务、素材、音轨、时长或剪辑决定与计划不符")]
+    InvalidCutReview,
     #[error("unsupported edit plan schema version {0}")]
     UnsupportedSchema(u32),
     #[error("job ID must not be empty")]
@@ -312,6 +320,7 @@ mod tests {
             source_path: "clip.mp4".into(),
             time_base: TimeBase::MILLISECONDS,
             source_duration_ticks: 12_000,
+            cut_review: None,
             revision: 0,
             keep: vec![TimeRange::new(1_000, 3_000), TimeRange::new(8_000, 10_000)],
             locked: vec![],

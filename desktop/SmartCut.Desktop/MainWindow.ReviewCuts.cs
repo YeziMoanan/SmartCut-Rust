@@ -71,6 +71,7 @@ public partial class MainWindow
     }
     private async Task ChangeLocksAsync(KeepDto[] next, bool undo = false)
     {
+        _appliedEvidence = null;
         var previous = _manualLocks;
         RestoreManualLocks(next);
         _oldLocks = undo ? null : previous;
@@ -113,6 +114,8 @@ public partial class MainWindow
     private void ShowPlanPlayer(string source, ReviewRange[] ranges)
     {
         var layout = new DockPanel { Margin=new Thickness(16) };
+        var evidencePane = new Expander { Header="已应用的剪辑依据与审片意见" };
+        DockPanel.SetDock(evidencePane,Dock.Bottom); layout.Children.Add(evidencePane);
         if (ContinuousTrackBox.SelectedItem is ContinuousOption { Stream: not null }) {
             var note = new TextBlock { Text="源片段预演按剪点跳转。连续背景轨请在导出的 MP4 或 WAV 中试听。", TextWrapping=TextWrapping.Wrap };
             DockPanel.SetDock(note,Dock.Top); layout.Children.Add(note);
@@ -135,6 +138,14 @@ public partial class MainWindow
         {
             running=false; player.Pause(); timer.Stop();
         }
+        var review = CurrentEvidence(_jobId ?? "",source,Keeps.Select(k=>new KeepDto(k.StartSeconds,k.EndSeconds)).ToArray(),
+            AudioTracks.FirstOrDefault(t=>t.IsAnalysisSelected)?.StreamIndex);
+        evidencePane.Content=MakeEvidencePanel(review,time=>{
+            if (!ready) return;
+            Pause();
+            player.Position=TimeSpan.FromMilliseconds(time);
+            clock.Text=$"审片依据 · 源 {time/1000d:F3} 秒";
+        });
         void ShowPosition(long pos)
         {
             var span=ranges[index];

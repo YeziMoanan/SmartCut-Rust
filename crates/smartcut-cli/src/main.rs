@@ -27,6 +27,8 @@ pub(crate) const SCHEMA_VERSION: u32 = 4;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlanFile {
+    #[serde(default)]
+    pub(crate) cut_review: Option<smartcut_core::cut_review::CutReview>,
     pub(crate) schema_version: u32,
     pub(crate) job_id: Option<String>,
     pub(crate) source_path: PathBuf,
@@ -65,6 +67,8 @@ pub(crate) struct SecondsCue {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CliPlan {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cut_review: Option<smartcut_core::cut_review::CutReview>,
     schema_version: u32,
     job_id: String,
     revision: u64,
@@ -361,6 +365,7 @@ fn to_core_plan(request: &PlanFile) -> Result<EditPlan> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(EditPlan {
+        cut_review: request.cut_review.clone(),
         schema_version: request.schema_version,
         job_id: request.job_id.clone().unwrap_or_default(),
         source_path: request.source_path.to_string_lossy().into_owned(),
@@ -409,6 +414,7 @@ fn seconds_to_ticks(seconds: f64) -> Result<i64> {
 
 fn from_core_plan(plan: &EditPlan, output: Option<PathBuf>, srt: Option<PathBuf>) -> CliPlan {
     CliPlan {
+        cut_review: plan.cut_review.clone(),
         schema_version: plan.schema_version,
         job_id: plan.job_id.clone(),
         revision: plan.revision,

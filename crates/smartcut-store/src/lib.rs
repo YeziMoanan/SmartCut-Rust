@@ -949,6 +949,7 @@ mod tests {
             source_path: "素材/input.mp4".into(),
             time_base: TimeBase::MILLISECONDS,
             source_duration_ticks: 5_000,
+            cut_review: None,
             revision: 2,
             locked: vec![],
             keep: vec![TimeRange::new(0, 5_000)],
