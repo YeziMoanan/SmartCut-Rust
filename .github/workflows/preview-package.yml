@@ -4,6 +4,11 @@ on:
   push:
     tags: ['v*-preview.*']
   workflow_dispatch:
+    inputs:
+      source_revision:
+        description: 'Optional full commit SHA of an earlier preview to rebuild and verify'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -12,10 +17,13 @@ jobs:
   package:
     runs-on: windows-2025
     timeout-minutes: 60
+    env:
+      PACKAGE_REVISION: ${{ inputs.source_revision || github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.97.0
       - uses: actions/setup-dotnet@v4
         with:
@@ -26,7 +34,11 @@ jobs:
           architecture: x64
       - name: Build twice and compare ZIP checksums
         shell: pwsh
-        run: ./scripts/package-windows.ps1 -Revision $env:GITHUB_SHA -VerifyReproducible
+        run: |
+          if ($env:PACKAGE_REVISION -notmatch '^[0-9a-f]{40}$') { throw 'Expected a full commit SHA.' }
+          git merge-base --is-ancestor $env:PACKAGE_REVISION $env:GITHUB_SHA
+          if ($LASTEXITCODE) { throw 'The requested revision is outside the selected history.' }
+          ./scripts/package-windows.ps1 -Revision $env:PACKAGE_REVISION -VerifyReproducible
       - name: Test the packaged launcher and upgrade from the first public preview
         if: github.repository == 'YeziMoanan/SmartCut-Rust'
         shell: pwsh
@@ -50,7 +62,7 @@ jobs:
       - name: Upload verified ZIP and checksum
         uses: actions/upload-artifact@v4
         with:
-          name: smartcut-preview-win-x64-${{ github.sha }}
+          name: smartcut-preview-win-x64-${{ env.PACKAGE_REVISION }}
           path: |
             artifacts/packages/*.zip
             artifacts/packages/*.zip.sha256

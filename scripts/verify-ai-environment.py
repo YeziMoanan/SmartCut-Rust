@@ -60,7 +60,10 @@ def verify(args, temp, component, requirements, existing):
     if args.install:
         prepared = temp / "首次 安装"
         installed = run(setup, prepared, profile, MISSING, offline=False)
-        assert installed["source"] == "managed" and Path(installed["python"]).is_relative_to(prepared)
+        assert installed["source"] == "managed", installed
+        python = Path(installed["python"]).resolve(strict=True)
+        # PowerShell can return the long spelling of a Windows 8.3 temp path.
+        assert python.is_relative_to(prepared.resolve(strict=True)), (python, prepared)
         repeated = run(setup, prepared, profile, MISSING)
         assert installed == repeated
         print(f"{profile}: cold portable install and offline repeat passed.")
