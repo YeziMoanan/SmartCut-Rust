@@ -199,9 +199,17 @@
 
                     <Border Style="{StaticResource Card}" Padding="14" Margin="0,0,0,12">
                         <StackPanel>
+                            <TextBlock Text="数据与缓存" FontSize="14" FontWeight="Bold" />
+                            <TextBlock x:Name="StorageDetailText" Text="正在读取应用数据位置…" TextWrapping="Wrap" FontSize="10" Foreground="#777E8B" Margin="0,8,0,0" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}" Padding="14" Margin="0,0,0,12">
+                        <StackPanel>
                             <TextBlock Text="素材信息" FontSize="14" FontWeight="Bold" />
                             <TextBlock x:Name="MediaNameText" Text="尚未选择素材" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,11,0,0" />
                             <TextBlock x:Name="MediaInfoText" Text="视频时长、画面规格和音轨将在探测后显示。" TextWrapping="Wrap" FontSize="10" Foreground="#818795" Margin="0,5,0,0" />
+                            <TextBlock x:Name="MediaPathText" Text="素材位置：未选择" TextWrapping="Wrap" FontSize="9" Foreground="#777E8B" Margin="0,5,0,0" />
                             <Grid Margin="0,13,0,5">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <TextBlock Text="交付音轨" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />

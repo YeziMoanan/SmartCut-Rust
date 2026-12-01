@@ -168,15 +168,19 @@ fn error_code(error: &anyhow::Error) -> &'static str {
     }
 }
 
-pub(crate) fn store() -> Result<Store> {
-    let path = if let Some(path) = env::var_os("SMARTCUT_DATABASE") {
+pub(crate) fn database_path() -> Result<PathBuf> {
+    Ok(if let Some(path) = env::var_os("SMARTCUT_DATABASE") {
         PathBuf::from(path)
     } else {
         match env::var_os("LOCALAPPDATA") {
             Some(base) => PathBuf::from(base).join("SmartCut-Rust").join("state.db"),
             None => env::current_dir()?.join("local-data").join("state.db"),
         }
-    };
+    })
+}
+
+pub(crate) fn store() -> Result<Store> {
+    let path = database_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("无法创建状态目录 {}", parent.display()))?;

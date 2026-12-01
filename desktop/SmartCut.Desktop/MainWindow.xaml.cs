@@ -190,6 +190,7 @@ public partial class MainWindow : Window
             SidebarMediaMeta.Text = FormatDuration(_durationSeconds);
             MediaNameText.Text = Path.GetFileName(path);
             MediaInfoText.Text = mediaInfo;
+            MediaPathText.Text = $"素材位置：{sourcePath}";
             ReplaceAudioTracks(audioTracks);
 
             Keeps.Clear();
@@ -288,6 +289,7 @@ public partial class MainWindow : Window
             ToolStatusDot.Fill = new SolidColorBrush(Color.FromRgb(217, 148, 49));
             ToolStatusText.Text = "等待 Rust 核心";
             ToolDetailText.Text = "未找到 smartcut-cli.exe。开发运行前请在仓库根目录执行 cargo build -p smartcut-cli。";
+            StorageDetailText.Text = "未找到 Rust CLI，无法读取 SQLite 位置。缓存当前版本尚未实现。";
             SetStatus("Rust CLI 尚未构建");
             return;
         }
@@ -301,11 +303,22 @@ public partial class MainWindow : Window
             {
                 ToolStatusText.Text = "诊断读取失败";
                 ToolDetailText.Text = result.Error.LastOrDefault() ?? "Rust 核心没有返回有效诊断。";
+                StorageDetailText.Text = "Rust CLI 未返回有效的存储位置诊断。";
                 SetStatus("媒体工具诊断失败");
                 return;
             }
 
             var root = document.RootElement;
+            var storage = FindPropertyByName(root, "storage");
+            var stateDirectory = storage is { } storageObject ? FindString(storageObject, "stateDirectory") : null;
+            var databasePath = storage is { } databaseObject ? FindString(databaseObject, "databasePath") : null;
+            var cacheImplemented = storage is { } cacheObject ? FindBoolean(cacheObject, "cacheImplemented") : null;
+            var storageError = storage is { } storageErrorObject ? FindString(storageErrorObject, "error") : null;
+            StorageDetailText.Text = storage is null
+                ? "当前 Rust CLI 未提供存储位置诊断。"
+                : storageError is not null
+                    ? $"无法读取应用数据位置：{storageError}"
+                    : $"状态目录：{stateDirectory ?? "未知"}\nSQLite：{databasePath ?? "未知"}\n缓存：{(cacheImplemented == false ? "当前版本尚未实现或占用缓存" : "状态未知")}";
             if (restoreConfiguredPaths)
             {
                 FfmpegPathBox.Text = FindConfiguredToolPath(root, "ffmpeg") ?? string.Empty;
@@ -368,6 +381,7 @@ public partial class MainWindow : Window
         {
             ToolStatusText.Text = "诊断不可用";
             ToolDetailText.Text = ex.Message;
+            StorageDetailText.Text = "读取 SQLite 位置失败；缓存当前版本尚未实现。";
             SetStatus("媒体工具诊断失败");
         }
     }

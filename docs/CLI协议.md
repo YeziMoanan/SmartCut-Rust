@@ -14,7 +14,7 @@
 | set-tools --ffmpeg PATH --ffprobe PATH --json | 由 Rust 将工具路径保存到 SQLite |
 | export --plan FILE --json [--ffmpeg PATH] [--ffprobe PATH] | 先按计划检查输出所需编码器，再生成 MP4/SRT、复核并登记产物；始终要求 H.264/libx264，仅当交付音轨非空时要求 AAC |
 
-FFmpeg/ffprobe 路径命令行参数优先级高于 SQLite 设置，再回退到当前进程的 PATH。SmartCut 不修改系统 PATH。`diagnostics` 的 `capabilities.outputEncoders` 返回 `checked`、`error`、`h264Libx264`、`aac` 和 `ready`。`checked` 表示能否读取所选 FFmpeg 的编码器清单，检查失败时 `error` 给出原因，不能据此断言编码器缺失；`ready` 仅在检查成功且 `libx264`、AAC 都齐备时为 true。`export` 根据计划选择的交付音轨，在创建临时产物和启动渲染前检查编码器：始终要求 `libx264`，仅在输出音轨非空时要求 AAC；缺项时返回错误。
+FFmpeg/ffprobe 路径命令行参数优先级高于 SQLite 设置，再回退到当前进程的 PATH。SmartCut 不修改系统 PATH。`diagnostics` 响应还包含 `storage.stateDirectory`、`storage.databasePath`、`storage.cacheImplemented` 和 `storage.error`：前两项报告状态目录与 SQLite 路径，`cacheImplemented` 当前固定为 `false`；路径获取失败时 `error` 描述原因且路径字段为空。素材绝对路径由桌面在导入后显示，不属于 diagnostics 响应。当前没有缓存实现或占用统计；应用读取源素材，不复制/搬移素材文件，也不搬移数据库。`diagnostics` 的 `capabilities.outputEncoders` 返回 `checked`、`error`、`h264Libx264`、`aac` 和 `ready`。`checked` 表示能否读取所选 FFmpeg 的编码器清单，检查失败时 `error` 给出原因，不能据此断言编码器缺失；`ready` 仅在检查成功且 `libx264`、AAC 都齐备时为 true。`export` 根据计划选择的交付音轨，在创建临时产物和启动渲染前检查编码器：始终要求 `libx264`，仅在输出音轨非空时要求 AAC；缺项时返回错误。
 
 ## 剪辑计划 schema 2
 

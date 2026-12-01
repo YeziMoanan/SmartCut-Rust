@@ -163,6 +163,15 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
             Some("未找到可用的 ffmpeg，无法检查编码器".to_owned()),
         ),
     };
+    let (state_directory, database_path, storage_error) = match crate::database_path() {
+        Ok(path) => (
+            path.parent()
+                .map(|directory| directory.display().to_string()),
+            Some(path.display().to_string()),
+            None,
+        ),
+        Err(error) => (None, None, Some(format!("{error:#}"))),
+    };
     println!(
         "{}",
         serde_json::json!({
@@ -180,6 +189,12 @@ pub(crate) fn diagnostics(options: &BTreeMap<String, String>) -> Result<()> {
                 },
                 "manualEditing": true,
                 "ai": false
+            },
+            "storage": {
+                "stateDirectory": state_directory,
+                "databasePath": database_path,
+                "cacheImplemented": false,
+                "error": storage_error
             }
         })
     );
