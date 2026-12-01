@@ -1,0 +1,20 @@
+<Window x:Class="SmartCut.Desktop.Views.MigrationWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="旧版数据导入" Width="510" Height="460" MinWidth="420" MinHeight="340" WindowStartupLocation="CenterOwner"
+    Background="#F5F6FA" FontFamily="Microsoft YaHei UI, Segoe UI" Closing="Window_Closing">
+    <Grid Margin="22">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <TextBlock Text="旧版数据导入" FontSize="24" FontWeight="SemiBold"/>
+        <StackPanel x:Name="Actions" Grid.Row="1" Orientation="Horizontal" Margin="0,12">
+            <Button Content="选择素材索引…" Click="Index_Click" Padding="12,7"/>
+            <Button Content="选择旧设置…" Click="Settings_Click" Padding="12,7" Margin="8,0,0,0"/>
+        </StackPanel>
+        <Border Grid.Row="2" CornerRadius="14" Background="White" Padding="14"><ScrollViewer VerticalScrollBarVisibility="Auto">
+            <TextBlock x:Name="Report" Text="选取旧版 index.json 或 settings.json，查看可导入的内容。" TextWrapping="Wrap" Foreground="#30415E"/>
+        </ScrollViewer></Border>
+        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+            <Button x:Name="Done" Content="关闭" Click="Done_Click" Padding="12,6" Margin="0,0,8,0"/>
+            <Button x:Name="Apply" Content="导入" Click="Apply_Click" IsEnabled="False" Padding="14,6" IsDefault="True"/>
+        </StackPanel>
+    </Grid>
+</Window>

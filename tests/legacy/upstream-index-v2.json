@@ -1,0 +1,124 @@
+{
+  "schema": {
+    "name": "smartcut.material-index",
+    "version": 2,
+    "segment_evidence_version": 1,
+    "legacy_segments_preserved": true
+  },
+  "source": "<fixture-path>",
+  "ai_backend_signature": "local",
+  "source_identity": {
+    "schema": "smartcut.media-identity",
+    "schema_version": 1,
+    "source_size": 99627,
+    "source_mtime_ns": 1796119583716581000,
+    "source_fingerprint": "ad2a4703b328659052d782ec424e5b38f6f1ee5c9cb82f625bad2f1fc2ce2fb2",
+    "fingerprint_mode": "sampled-sha256-v1",
+    "fingerprint_bytes": 65536,
+    "source_path": "<fixture-path>",
+    "identity_key": "38481e91354c836d6c4b20d9ec3ecdc64273b935002cffc5a520d843c97adb2b"
+  },
+  "name": "demo",
+  "duration": 4.0,
+  "duration_exact": 4.0,
+  "width": 160,
+  "height": 90,
+  "fps": 25.0,
+  "video_codec": "h264",
+  "audio_streams": [
+    {
+      "ordinal": 0,
+      "index": 1,
+      "codec": "aac",
+      "channels": 1,
+      "sample_rate": 44100,
+      "label": "音轨 1 · aac 单声道 44kHz"
+    }
+  ],
+  "audio_stream_used": 0,
+  "analysis_tracks_requested": [
+    0
+  ],
+  "track_kinds": {},
+  "speech_tracks": [],
+  "asr_requested": false,
+  "asr_profile": null,
+  "has_speech": false,
+  "thumb_failures": 0,
+  "index_dir": "<fixture-path>",
+  "segments": [],
+  "segments_refined": [],
+  "segments_refined_version": null,
+  "segments_refined_metadata": {},
+  "segment_evidence": [],
+  "subtitle_alignment_blockers": [],
+  "subtitle_alignment_diagnostics": [],
+  "semantic": [],
+  "seg_feat": [],
+  "complete": {},
+  "scores": [],
+  "scores_source": "local",
+  "analysis": {
+    "step": 1.0,
+    "times": [
+      0.0,
+      1.0,
+      2.0,
+      3.0
+    ],
+    "diffs": [
+      0.0,
+      0.284,
+      0.315,
+      0.257
+    ],
+    "runs": [
+      [
+        0.0,
+        3.95
+      ]
+    ],
+    "audio_1s": [
+      -21.0,
+      -20.9,
+      -21.0,
+      -21.0
+    ],
+    "visual_cache": {
+      "schema": "smartcut.video-frame-proxy",
+      "cache_key": "374b1f0b490b23e903522958046883fc8f7a538649048f90f88792c400fe916a",
+      "source_fingerprint": "ad2a4703b328659052d782ec424e5b38f6f1ee5c9cb82f625bad2f1fc2ce2fb2",
+      "reused": false,
+      "algorithm_version": "ffmpeg-fps2-scale384-jpeg5-v1",
+      "fps": 2.0,
+      "width": 384,
+      "frame_count": 8,
+      "consumer": "neutral_motion_ingest"
+    }
+  },
+  "cards": [
+    {
+      "start": 0.0,
+      "end": 3.95,
+      "text": "",
+      "emotion": "普通",
+      "motion": 0.214,
+      "speech_evidence": {
+        "segment_ids": [],
+        "word_start": null,
+        "word_end": null,
+        "source_audio_tracks": []
+      },
+      "id": "c0001",
+      "duration": 3.95,
+      "peak": 0.95,
+      "highlight": true,
+      "thumb": "thumbs/c0001.jpg",
+      "tags": [
+        "音量高光"
+      ],
+      "title": "高光片段",
+      "cats": []
+    }
+  ]
+}
