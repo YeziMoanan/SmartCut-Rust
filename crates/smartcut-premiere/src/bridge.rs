@@ -35,6 +35,8 @@ struct Plan {
     duration_seconds: f64,
     keep: Vec<Range>,
     #[serde(default)]
+    locked: Vec<Range>,
+    #[serde(default)]
     subtitles: Vec<Cue>,
     output_audio_stream_indices: Option<Vec<u32>>,
 }
@@ -80,6 +82,16 @@ fn edit_plan(plan: &Plan) -> Result<EditPlan> {
             ))
         })
         .collect::<Result<_>>()?;
+    let locked = plan
+        .locked
+        .iter()
+        .map(|r| {
+            Ok(TimeRange::new(
+                millis(r.start_seconds)?,
+                millis(r.end_seconds)?,
+            ))
+        })
+        .collect::<Result<_>>()?;
     let core = EditPlan {
         schema_version: plan.schema_version,
         job_id: "premiere".into(),
@@ -88,6 +100,7 @@ fn edit_plan(plan: &Plan) -> Result<EditPlan> {
         source_duration_ticks: millis(plan.duration_seconds)?,
         revision: 1,
         keep,
+        locked,
         output_audio_stream_indices: plan.output_audio_stream_indices.clone(),
         analysis_audio_stream_index: None,
         subtitles,

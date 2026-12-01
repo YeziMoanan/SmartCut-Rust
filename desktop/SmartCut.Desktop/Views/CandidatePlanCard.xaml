@@ -38,6 +38,13 @@
                 <ListBox x:Name="SceneRows" MaxHeight="130" DisplayMemberPath="Label" AutomationProperties.Name="镜头证据，选择后定位到源视频"/>
             </Expander>
             <CheckBox x:Name="ProtectSelectedKeeps" Content="保护保留区间表的选中行" Margin="0,5,0,0"/>
+            <WrapPanel Margin="0,4">
+                <Button x:Name="LockRows" Content="锁定选中区间" Style="{StaticResource ActionButton}" Padding="6,3"/>
+                <Button x:Name="UnlockRows" Content="解除选中锁定" Style="{StaticResource ActionButton}" Padding="6,3" Margin="4,0,0,0"/>
+                <Button x:Name="UndoLock" Content="撤销锁定操作" Style="{StaticResource ActionButton}" Padding="6,3" Margin="4,0,0,0"/>
+            </WrapPanel>
+            <ListBox x:Name="LockedRows" MaxHeight="85" SelectionMode="Extended" DisplayMemberPath="Label" AutomationProperties.Name="已锁定区间"/>
+            <Button x:Name="ReviewCuts" Content="按当前计划预览与审片…" Style="{StaticResource ActionButton}" Margin="0,5,0,0"/>
             <WrapPanel Margin="0,8,0,3">
                 <Button x:Name="PreviewCandidateButton" Content="生成预览" Style="{StaticResource ActionButton}" Padding="8,5" />
                 <Button x:Name="CancelCandidateButton" Visibility="Collapsed" Content="取消" Style="{StaticResource ActionButton}" Padding="8,5" Margin="5,0,0,0" />

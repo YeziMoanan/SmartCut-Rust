@@ -105,6 +105,20 @@ fn rank(input: Ranking, count: usize, python: &str) -> Result<Ranked> {
 }
 
 pub(crate) fn propose(options: &BTreeMap<String, String>) -> Result<()> {
+    if let Some(path) = options.get("review") {
+        let (_, plan) = crate::parse_plan_file(Path::new(path))?;
+        let mut cursor = 0;
+        let ranges: Vec<_> = plan.keep.iter().map(|r| {
+            let offset = cursor;
+            cursor += r.duration();
+            serde_json::json!({"sourceStart":r.start,"sourceEnd":r.end, "outputStart":offset,"outputEnd":cursor})
+        }).collect();
+        println!(
+            "{}",
+            serde_json::json!({"ok":true,"ranges":ranges,"durationMs":cursor})
+        );
+        return Ok(());
+    }
     if let Some(path) = options.get("proofread") {
         return terms::command(&read_bounded(Path::new(path), 16 * 1024 * 1024)?);
     }
@@ -119,8 +133,17 @@ pub(crate) fn propose(options: &BTreeMap<String, String>) -> Result<()> {
         .as_object_mut()
         .context("请求必须是对象")?
         .remove("ranking");
+    let reused = value
+        .as_object_mut()
+        .and_then(|object| object.remove("cachedRanking"));
     let request: smartcut_core::suggestion::Request = serde_json::from_value(value)?;
-    let ranked = match ranking.filter(|v| !v.is_null()) {
+    let ranking = ranking.filter(|v| !v.is_null());
+    let reused = reused.filter(|v| !v.is_null());
+    ensure!(
+        ranking.is_none() || reused.is_none(),
+        "不能同时请求模型推理和已有排序"
+    );
+    let ranked = match ranking {
         Some(value) => Some(rank(
             serde_json::from_value(value)?,
             request.speech.len(),
@@ -129,7 +152,7 @@ pub(crate) fn propose(options: &BTreeMap<String, String>) -> Result<()> {
                 .map(String::as_str)
                 .unwrap_or("python"),
         )?),
-        None => None,
+        None => reused.map(serde_json::from_value).transpose()?,
     };
     let suggestion = smartcut_core::suggestion::suggest_ranked(
         request,

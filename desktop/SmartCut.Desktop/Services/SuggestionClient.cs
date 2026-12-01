@@ -14,7 +14,7 @@ internal sealed record RankSentence(int Id, string Text);
 internal sealed record RankRequest(string Provider, string ModelDir, string Model, string Endpoint, bool Consent, RankSentence[] Segments);
 internal sealed record RankReason(int Id, string Reason);
 internal sealed record RankResult(string Model, int[] RankedIds, RankReason[] Reasons);
-internal sealed record SuggestionRequest(long DurationMs, int TargetPercent, CandidateSpan[] Speech, CandidateSpan[] Quiet, CandidateSpan[] Locked, RankRequest? Ranking, bool GameMode);
+internal sealed record SuggestionRequest(long DurationMs, int TargetPercent, CandidateSpan[] Speech, CandidateSpan[] Quiet, CandidateSpan[] Locked, RankRequest? Ranking, bool GameMode, RankResult? CachedRanking);
 internal sealed record SuggestionReply(CandidateSpan[] Keep, long EffectiveMs, long TargetMs, long ActualMs, long ProtectedMs, long SourceMs, int TargetPercent, string Reason, RankResult? Ranking);
 
 internal static class SuggestionClient
@@ -54,7 +54,7 @@ internal static class SuggestionClient
                 previous = span.EndMs;
             }
             if (actual != result.ActualMs) throw new InvalidDataException("候选时长与保留区间不一致。");
-            if (request.Ranking is null) return result;
+            if (request.Ranking is null && request.CachedRanking is null) return result;
             var ranked = root.GetProperty("ranking").Deserialize<RankResult>(Json);
             if (ranked is null || ranked.Reasons.Length != request.Speech.Length || ranked.Reasons.Any(r =>
                     r.Id < 0 || r.Id >= request.Speech.Length || string.IsNullOrWhiteSpace(r.Reason)))

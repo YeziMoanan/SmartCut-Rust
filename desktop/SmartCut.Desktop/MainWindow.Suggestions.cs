@@ -17,6 +17,8 @@ public partial class MainWindow
     private bool _replacingKeeps;
     private bool _savingCandidate;
     private TaskCompletionSource? _candidateFinished;
+    private (RankingIdentity Key, RankResult Result)? _rankCache;
+    private sealed record RankingIdentity(TranscriptSegmentDraft[] Speech, string Provider, string Python, string Model, string Endpoint, string ModelSignature);
     private (string Source, long Size, long Modified, long Duration, ReviewScene[] Scenes)? _sceneCache;
     private sealed record ReviewScene(long TimeMs, long StartMs, long EndMs, int ChangePercent)
     {
@@ -40,6 +42,7 @@ public partial class MainWindow
     {
         _suggestionInitialized = true;
         InitializeTerms();
+        InitializeCutReview();
         CandidateCard.GameMode.Checked += (_, _) => CandidateOptionsChanged();
         CandidateCard.GameMode.Unchecked += (_, _) => CandidateOptionsChanged();
         CandidateCard.SceneRows.SelectionChanged += (_, _) =>
@@ -175,6 +178,7 @@ public partial class MainWindow
         if (_candidateInputs != context)
         {
             var changedTrack = _candidateInputs?.Source != context.Source || _candidateInputs?.Track != context.Track;
+            if (_candidateInputs?.Speech != context.Speech || changedTrack) _rankCache = null;
             DropCandidate("素材、分析轨或证据已变化，请重新生成预览。", changedTrack);
             _candidateInputs = context;
             if (changedTrack)
@@ -187,6 +191,7 @@ public partial class MainWindow
         var editorIdle = _editorEnabled && !_isClosing && !_closePending && !_restoringPlan && !_isImporting
                       && _transcriptionCancellation is null && _soundCancellation is null && _activeExportTask is not { IsCompleted: false };
         var idle = editorIdle && !_savingCandidate && _calculatingCandidate is null;
+        UpdateCutReview(idle);
         UpdateTermsControls(idle);
         CandidateCard.GameMode.IsEnabled = idle;
         CandidateCard.RankingMode.IsEnabled = CandidateCard.RankingSettings.IsEnabled = idle;
@@ -215,13 +220,16 @@ public partial class MainWindow
         if (!TryGetCli(out var cli)) { CandidateCard.CandidateStatus.Text = "找不到 Rust 核心，请先构建 smartcut-cli。"; return; }
         var inputs = _candidateInputs;
         var quiet = CandidateCard.AllowQuietCuts.IsChecked == true ? inputs.Sound : null;
-        var locked = CandidateCard.ProtectSelectedKeeps.IsChecked == true
-            ? KeepGrid.SelectedItems.OfType<KeepSegment>().Select(k => new KeepDto(k.StartSeconds, k.EndSeconds)).ToArray() : [];
+        var selected = CandidateCard.ProtectSelectedKeeps.IsChecked == true
+            ? KeepGrid.SelectedItems.OfType<KeepSegment>().Select(k => new KeepDto(k.StartSeconds, k.EndSeconds)) : [];
+        var locked = _manualLocks.Concat(selected).ToArray();
         var percent = (int)Math.Round(CandidateCard.CandidatePercent.Value);
         var duration = _durationSeconds;
         var provider = RankProvider;
         var remote = provider is "openai" or "gemini" or "claude";
         RankRequest? ranking = null;
+        RankResult? cachedRanking = null;
+        RankingIdentity? rankIdentity = null;
         var python = CandidateCard.RankPython.Text.Trim();
         var key = "";
         if (provider != "rule")
@@ -237,10 +245,22 @@ public partial class MainWindow
                 || (uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback))
                 || uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0))
             { CandidateCard.CandidateStatus.Text = "请填写完整 HTTPS 接口地址，自建回环服务也可使用 HTTP。"; return; }
-            var sentences = speech.Select((row, id) => new RankSentence(id, row.Text)).ToArray();
-            if (remote && !ConfirmRanking(endpoint.Replace("{model}", Uri.EscapeDataString(model)), model, sentences)) return;
-            if (remote) { key = CandidateCard.RankKey.Password; CandidateCard.RankKey.Clear(); }
-            ranking = new RankRequest(provider, remote ? "" : directory, model, endpoint, remote, sentences);
+            string signature;
+            try
+            {
+                signature = remote ? "" : string.Join("|", System.IO.Directory.EnumerateFiles(directory,"*.gguf").Take(2)
+                    .Select(p => new System.IO.FileInfo(p)).Select(f=>$"{f.FullName}/{f.Length}/{f.LastWriteTimeUtc.Ticks}"));
+            }
+            catch (Exception ex) { CandidateCard.CandidateStatus.Text = LimitText(ex.Message,180); return; }
+            rankIdentity = new RankingIdentity(speech,provider,python, model,endpoint,signature);
+            if (_rankCache is { } hit && hit.Key == rankIdentity) cachedRanking = hit.Result;
+            else
+            {
+                var sentences = speech.Select((row, id) => new RankSentence(id, row.Text)).ToArray();
+                if (remote && !ConfirmRanking(endpoint.Replace("{model}", Uri.EscapeDataString(model)), model, sentences)) return;
+                if (remote) { key = CandidateCard.RankKey.Password; CandidateCard.RankKey.Clear(); }
+                ranking = new RankRequest(provider, remote ? "" : directory, model, endpoint, remote, sentences);
+            }
         }
         DropCandidate("正在生成候选…", false);
         using var session = new CancellationTokenSource();
@@ -263,7 +283,7 @@ public partial class MainWindow
                     speech.Select(r => new CandidateSpan(CandidateMs(r.StartSeconds), CandidateMs(r.EndSeconds))).ToArray(),
                     quiet?.Where(r => r.IsQuiet).Select(r => new CandidateSpan(r.StartMs, r.EndMs)).ToArray() ?? [],
                     locked.Select(r => new CandidateSpan(CandidateMs(r.StartSeconds), CandidateMs(r.EndSeconds)))
-                        .Concat(scenes.Select(s => new CandidateSpan(s.StartMs,s.EndMs))).ToArray(), ranking, gameMode);
+                        .Concat(scenes.Select(s => new CandidateSpan(s.StartMs,s.EndMs))).ToArray(), ranking, gameMode, cachedRanking);
                 return SuggestionClient.PreviewAsync(cli, req, python, key, session.Token);
             }, session.Token);
             if (session.IsCancellationRequested || _isClosing || _closePending || inputs != CurrentCandidateInputs()) return;
@@ -278,6 +298,7 @@ public partial class MainWindow
             }
             if (result.Ranking is { } ranked)
             {
+                if (rankIdentity is not null) _rankCache = (rankIdentity,ranked);
                 CandidateCard.RankReview.Header = $"{ranked.Model} · 查看 {ranked.Reasons.Length} 条依据";
                 CandidateCard.RankReview.Visibility = Visibility.Visible;
                 CandidateCard.RankReasons.ItemsSource = ranked.Reasons.Select(r =>
@@ -285,7 +306,8 @@ public partial class MainWindow
             }
             CandidateCard.CandidateStatus.Text = $"候选 {result.Keep.Length} 段，共 {FormatDuration(result.ActualMs / 1000d)}。" +
                 $"有效时长 {FormatDuration(result.EffectiveMs / 1000d)}，目标 {FormatDuration(result.TargetMs / 1000d)}，" +
-                $"保护 {FormatDuration(result.ProtectedMs / 1000d)}。{result.Reason}";
+                $"保护 {FormatDuration(result.ProtectedMs / 1000d)}。{result.Reason}" +
+                (cachedRanking is null ? "" : " 已复用本次排序。");
         }
         catch (OperationCanceledException) when (session.IsCancellationRequested)
         {

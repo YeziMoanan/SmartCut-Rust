@@ -101,6 +101,8 @@ pub struct EditPlan {
     pub source_duration_ticks: i64,
     pub revision: u64,
     pub keep: Vec<TimeRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locked: Vec<TimeRange>,
     /// Global ffprobe stream indices to include in the rendered output.
     /// `None` preserves legacy behavior and includes every audio stream;
     /// `Some([])` intentionally exports no audio.
@@ -148,6 +150,30 @@ impl EditPlan {
                 return Err(PlanError::UnorderedOrOverlappingRanges(index));
             }
             previous_end = range.end;
+        }
+        let mut keep_index = 0;
+        let mut lock_end = 0;
+        for (index, lock) in self.locked.iter().enumerate() {
+            if lock.start < lock_end || lock.end <= lock.start {
+                return Err(PlanError::UncoveredLock(index));
+            }
+            while keep_index < self.keep.len() && self.keep[keep_index].end <= lock.start {
+                keep_index += 1;
+            }
+            let mut covered = lock.start;
+            for span in &self.keep[keep_index..] {
+                if span.start > covered {
+                    break;
+                }
+                covered = span.end;
+                if covered >= lock.end {
+                    break;
+                }
+            }
+            if covered < lock.end {
+                return Err(PlanError::UncoveredLock(index));
+            }
+            lock_end = lock.end;
         }
 
         let mut selected_audio = BTreeSet::new();
@@ -279,6 +305,8 @@ pub enum PlanError {
     RangeBeyondSource(usize),
     #[error("keep range {0} is out of order or overlaps the preceding range")]
     UnorderedOrOverlappingRanges(usize),
+    #[error("人工锁定区间 {0} 已越界、重叠或从保留段中移除，请先解除锁定")]
+    UncoveredLock(usize),
     #[error("audio stream index {0} is selected more than once")]
     DuplicateAudioStreamIndex(u32),
     #[error("subtitle cue {0} has invalid bounds")]
@@ -302,6 +330,7 @@ mod tests {
             source_duration_ticks: 12_000,
             revision: 0,
             keep: vec![TimeRange::new(1_000, 3_000), TimeRange::new(8_000, 10_000)],
+            locked: vec![],
             output_audio_stream_indices: None,
             analysis_audio_stream_index: None,
             subtitles: vec![SubtitleCue::new(8_500, 9_500, "你好")],
@@ -321,6 +350,19 @@ mod tests {
         assert_eq!(plan.output_position(8_000), Some(2_000));
         assert_eq!(plan.output_position(9_000), Some(3_000));
         assert_eq!(plan.output_position(10_000), None);
+    }
+
+    #[test]
+    fn a_lock_may_span_touching_keeps_but_never_a_removed_gap() {
+        let mut plan = sample_plan();
+        plan.keep = vec![TimeRange::new(0, 300), TimeRange::new(300, 500)];
+        plan.locked = vec![TimeRange::new(250, 400)];
+        plan.validate().unwrap();
+        let restored: EditPlan =
+            serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+        assert_eq!(restored.locked, plan.locked);
+        plan.keep[1].start += 1;
+        assert!(matches!(plan.validate(), Err(PlanError::UncoveredLock(0))));
     }
 
     #[test]
